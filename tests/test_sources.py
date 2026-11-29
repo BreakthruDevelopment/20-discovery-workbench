@@ -6,6 +6,7 @@ The symlink fixture is built here, at test time: the committed pack contains no 
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -506,31 +507,44 @@ def test_verify_quote_has_no_caller_outside_the_two_rules() -> None:
     what this test exists to prevent. #19 was filed because the docstring had drifted to naming one
     caller when there were three; a count in prose is what drifts, so the count lives here.
 
-    Read as source rather than by patching the method: a monkeypatched counter would see only the
+    Read from source rather than by patching the method: a monkeypatched counter would see only the
     call sites some test happens to exercise, and the ones that matter are the ones nobody ran.
+    Parsed rather than grepped, because `.verify_quote(` appears in prose too -- this module's own
+    docstring is an example -- and a phantom caller is as bad as a missed one.
 
-    **What it does and does not catch**, measured by sabotage rather than assumed. It fails on a
-    fourth shipped caller and it fails on a *removed* one, which is the more valuable direction --
-    deleting `evidence.py`'s re-check, 20.5's central provenance rule, fails this test even though
-    the suite otherwise stays green. It does **not** see a call spelled so the text is not in the
-    file: `getattr(library, "verify" + "_quote")(...)` passes. That is a deliberate limit, not an
-    oversight -- defeating it needs an import graph, and anyone writing that line is not doing it
-    by accident, which is the only thing this test claims to stop. It also only reads `workbench/`;
-    the two other non-test modules in the tree (`scripts/coverage_map.py`,
-    `sources/acme-p2p/generate.py`) hold no store and no library, so a call from them could not
-    resolve a path under `assert_can` in the first place.
+    **What it does and does not catch**, measured by sabotage rather than assumed:
+
+    * A fourth shipped caller: **caught**.
+    * A *removed* caller: **caught**, which is the direction worth having -- deleting
+      `evidence.py`'s re-check, 20.5's central provenance rule, drops the module out of the set.
+      Two tests in `test_readout_provenance.py` catch that sabotage as well, so this test is a
+      second line there rather than the only one.
+    * A caller added as `getattr(library, "verify" + "_quote")(...)`: **not caught**, since no
+      `verify_quote` attribute is named in the syntax tree. A deliberate limit -- catching it needs
+      an import graph, and nobody writes that line by accident, which is all this test claims to
+      stop. Note the asymmetry: hiding an *existing* call that way is still caught, because its
+      module drops out of the expected set.
+
+    It reads only `workbench/`. The two other non-test modules in the tree
+    (`scripts/coverage_map.py`, `sources/acme-p2p/generate.py`) hold neither a store nor a library,
+    so a call from either could not resolve a path under `assert_can` in the first place.
     """
     package = Path(__file__).resolve().parent.parent / "workbench"
-    callers = {
-        module.relative_to(package).as_posix()
-        for module in package.rglob("*.py")
-        # `.verify_quote(`: the definition in core/sources.py is `def verify_quote(`, and a mention
-        # inside a comment or docstring has no call parenthesis, so neither is counted.
-        if ".verify_quote(" in module.read_text(encoding="utf-8")
-    }
+    modules = sorted(package.rglob("*.py"))
+    assert modules, "no modules found: the test would pass by finding nothing"
+    callers = set()
+    for module in modules:
+        tree = ast.parse(module.read_text(encoding="utf-8"), filename=str(module))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "verify_quote"
+            ):
+                callers.add(module.relative_to(package).as_posix())
     assert callers == {
         # Writes the `verified` flag; the only caller that sees a model's proposed quote, bounded
-        # at MAX_FINDINGS per question and answered into the row rather than back to the model.
+        # at MAX_FINDINGS per question by the coordinator's tool surface, not by the store.
         "core/store.py",
         # Re-checks a stored quote before synthesis reads it (20.5's provenance rule).
         "readout/evidence.py",

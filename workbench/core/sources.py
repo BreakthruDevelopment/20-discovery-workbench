@@ -414,11 +414,18 @@ class SourceLibrary:
           store first -- `store.record_claims`' own `source_document` lookup, or
           `store.document_path(principal, ...)` -- so it is authorised under `assert_can` and
           names a document the claim's own question named.
-        * **The quote is not a question a requester can ask repeatedly.** `store.record_claims`
-          does check quotes a model proposed, but at most `MAX_FINDINGS` of them, once, as part of
-          writing them, and it keeps the answer as the row's `verified` flag instead of returning
-          it. The re-check callers (`readout.evidence`, `cli.readout`) pass back a `quote` the
-          store itself recorded. Neither lets anyone probe with text of their own choosing.
+        * **The quote must not be a question a requester can ask repeatedly.** Nothing in this
+          class or in `store.record_claims` enforces that, and mistaking it for enforced is the
+          trap: `record_claims` takes an unbounded `Iterable[NewClaim]` and returns every `Claim`
+          with its `verified` flag set, so a caller looping it with quotes of its own choosing has
+          exactly the oracle measured above, with the answers on the return value. What closes it
+          today is the coordinator's tool surface, one level up: `Answer.findings` is capped at
+          `MAX_FINDINGS` (`coordinator.schemas`), `SubmitAnswerTool` refuses a second answer for a
+          question, each question is recorded once per run, and the coordinator keeps only
+          `len(recorded)` -- no per-quote flag reaches a prompt. The other two callers
+          (`readout.evidence`, `cli.readout`) re-check a `quote` the store itself recorded, and
+          `wb trace` is given a claim id rather than a quote, so running it again re-asks the same
+          question. **A new caller has to bring its own bound; the store will not supply one.**
 
         A model never calls this directly, and it has no tool that does. A caller that broke
         either rule -- a path a requester supplied, or an unbounded series of quotes it chose --
