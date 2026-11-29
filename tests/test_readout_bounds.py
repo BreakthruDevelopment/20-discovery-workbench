@@ -15,6 +15,7 @@ from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
 from workbench.core.config import SYNTHESIS_INPUT_CAP
 from workbench.core.store import Claim
 from workbench.readout.evidence import (
+    _NOTE_ROOM,
     _STATES_NOTE_ROOM,
     AdmittedClaim,
     Evidence,
@@ -35,7 +36,7 @@ def _question(
     return QuestionView(
         question_id=f"q{seq}",
         seq=seq,
-        text=f"question {seq} " + "word " * 80 if text is None else text,
+        text=(f"question {seq} " + "word " * 80) if text is None else text,
         state=state,
         verified_claims=claims,
         error_category="throttled" if state == "failed" else None,
@@ -231,3 +232,112 @@ def test_a_gap_the_sanitiser_drops_is_still_counted_as_omitted() -> None:
     # plus the dropped one. Nothing is reported as covered that was not.
     assert locked["gaps_omitted"] == (40 - MAX_GAPS) + 1
     assert f"  {(40 - MAX_GAPS) + 1} further gap(s) not listed here" in _coverage_lines(locked)
+
+
+def test_a_short_failed_state_still_fits_behind_a_long_one_that_did_not() -> None:
+    """Inside one kind every block that fits is taken (#44 review).
+
+    Stopping at the first refused failure would leave the tail of the room empty while
+    further failures sit behind a count -- information lost for no promise kept, since two
+    failed runs are equally important. Between kinds the rule is the opposite, and the test
+    below is the one that holds it.
+    """
+    long_failed = [_question(seq, "failed") for seq in range(1, 10)]
+    short_failed = [_question(50, "failed", text="the short one")]
+    message, _shown, _omitted = build_message([*long_failed, *short_failed], _admitted(2), cap=CAP)
+    listed = message.count("state=failed")
+    # A long block was refused, or this test is not about the case it names.
+    assert listed < 10
+    assert "the short one" in message
+    # The short block is extra, not a replacement: the long ones that fit are all still there.
+    assert listed == message.count("text: question ") + 1
+
+
+def test_a_question_with_no_run_never_takes_room_a_failed_run_was_refused() -> None:
+    """`None` ranks below `failed` in `coverage_document`, so it ranks below it here too.
+
+    Before the three-group split, `state=None` shared the non-`ok` group with `failed`: eight
+    long no-run questions ahead of a long failure and ten short ones listed the eight no-run
+    questions and **no failure at all** (#44 review).
+    """
+    questions = [
+        *(_question(seq, None) for seq in range(1, 9)),
+        _question(20, "failed"),
+        *(_question(seq, "failed", text=f"short {seq}") for seq in range(21, 31)),
+    ]
+    message, _shown, _omitted = build_message(questions, _admitted(2), cap=CAP)
+    # Every failure is listed -- they are what the room is for.
+    assert message.count("state=failed") == 11
+    # And the no-run questions take only what is left.
+    assert 0 < message.count("state=missing") < 8
+    assert "state=ok" not in message
+
+
+def test_the_claims_truncation_note_has_room_reserved_and_is_never_cut() -> None:
+    """`_NOTE_ROOM` on the claims side, the sibling of `_STATES_NOTE_ROOM` (#44 review).
+
+    At 0 the note is what the cap cuts: measured at the real cap with 40 claims of 300-character
+    text and quote, the message ended `[CLAIMS TRUNCATED: 28 further ver` -- a message that
+    truncated its claims and could not say so, which is the defect the states side already
+    pinned. This also exercises `build_message`'s final clamp, since that shape lands on the cap.
+    """
+    assert _NOTE_ROOM >= 200
+    claims = tuple(
+        AdmittedClaim(
+            label=f"C{index}",
+            claim=Claim(
+                id=f"id-{index}",
+                engagement_id="acme",
+                question_id="q1",
+                text=f"claim {index} " + "x" * 300,
+                doc_id="doc",
+                quote="q" * 300,
+                verified=True,
+                confidence=0.9,
+            ),
+        )
+        for index in range(1, 41)
+    )
+    message, shown, omitted = build_message((_question(1),), claims, cap=CAP)
+    assert len(message) <= CAP
+    assert omitted > 0
+    assert len(shown) == 40 - omitted
+    # The whole sentence, not a prefix of it.
+    assert f"[CLAIMS TRUNCATED: {omitted} further verified claim(s) are not listed here " in message
+    assert "and must not be cited.]\n" in message
+    assert message.endswith("\n")
+
+
+def test_a_claim_the_cap_omitted_is_not_citable() -> None:
+    """The module's provenance promise: a claim the cap left out cannot be cited (#44 review).
+
+    `shown` is what `Evidence.resolve` trusts, so a label reaching it without reaching the
+    message would let the model cite a claim it was never given.
+    """
+    claims = _admitted(40)
+    message, shown, omitted = build_message((_question(1),), claims, cap=400)
+    assert omitted > 0
+    for item in claims:
+        listed = f"id={item.label} " in message
+        assert listed is (item.label in shown), item.label
+    evidence = Evidence(
+        admitted=claims,
+        shown_labels=shown,
+        questions=(),
+        message=message,
+        omitted_claims=omitted,
+    )
+    omitted_labels = [item.label for item in claims if item.label not in shown]
+    assert omitted_labels
+    for label in omitted_labels:
+        assert evidence.resolve(label) is None
+
+
+def test_no_claims_at_all_says_none() -> None:
+    """The `- none` arm, sibling of `- none recorded`: an empty section reads as "no claims
+    were verified", which is a different statement from "the cap dropped them"."""
+    message, shown, omitted = build_message((_question(1),), (), cap=CAP)
+    assert "VERIFIED CLAIMS:\n- none\n" in message
+    assert "CLAIMS TRUNCATED" not in message
+    assert shown == frozenset()
+    assert omitted == 0

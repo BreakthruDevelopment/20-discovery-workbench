@@ -119,9 +119,9 @@ def build_message(
     Each section gets its own share of the cap, so neither crowds the other out. Run states may
     use at most half of what is left after the fixed preamble; claims get the rest, plus any of
     the states' half the states did not need. When states overflow their share, the ones that
-    are not `ok` are listed first (a failed run is the thing synthesis must not lose), nothing
-    is listed in the room a state that did not fit was refused (see `_choose_states`), and a
-    line says how many were left out. Once one claim does not fit, the rest are omitted too: the
+    are not `ok` are listed first (a failed run is the thing synthesis must not lose), no kind
+    is listed in room a more important kind was refused (see `_choose_states`), and a line says
+    how many were left out. Once one claim does not fit, the rest are omitted too: the
     listed claims are a prefix, and a note says how many were left out.
     """
     limit = max(0, cap)
@@ -196,37 +196,51 @@ def _state_block(question: QuestionView) -> str:
 def _choose_states(
     questions: Sequence[QuestionView], blocks: Sequence[str], room: int
 ) -> list[int]:
-    """Indexes of the states that fit in `room`: every one if they fit, else non-`ok` first.
+    """Indexes of the states that fit in `room`: every one if they fit, else by kind.
 
-    Packed in two groups, non-`ok` first, and **a block that does not fit ends the packing**.
-    Nothing after it is allowed into the room it was refused.
+    Three groups, in the order `coverage_document` ranks its gaps -- `failed`, then a question
+    with no run at all, then `ok`. **Inside** a group every block that fits is taken, in
+    question order. **Between** groups, a block that did not fit stops the packing: a less
+    important kind is never listed in room a more important one was refused.
 
-    That `break` is the point of this function. With a `continue` -- skip what does not fit and
-    keep going -- a small `ok` block takes room a larger `failed` block could not use, which is
-    the inverse of the ordering this section exists to protect. Measured at the real 8,000
-    character cap, with 9 failed runs carrying long question text (462-character blocks) and 10
-    `ok` runs carrying short text (56-character blocks): 8 of the 9 failed runs listed **and 2
-    `ok` runs listed**, with the ninth failure behind a count. A failed run is the thing
-    synthesis must not lose, so an `ok` run never takes its place.
+    Both halves of that are the point.
 
-    The same rule inside a group keeps the listing in question order: the earliest runs of a
-    kind are the ones listed, rather than whichever happen to be small.
+    Between groups, because the alternative is the inversion this section exists to prevent. A
+    single pass that skipped what did not fit and kept going let a small `ok` block take room a
+    larger `failed` block could not use: measured at the real 8,000-character cap with 9 failed
+    runs carrying long question text (463-character blocks) and 10 `ok` runs carrying short text
+    (63-character blocks), 8 of the 9 failed runs were listed **and 2 `ok` runs were listed**,
+    with the ninth failure behind a count. A failed run is the thing synthesis must not lose.
+    `None` is its own group for the same reason: it ranks below `failed` in coverage, so it may
+    not take a failure's room either (measured: 8 long no-run questions ahead of one long and
+    ten short failures listed the 8 no-run runs and no failure at all).
+
+    Inside a group, because every block of one kind is equally important, so listing fewer of
+    them buys nothing. Stopping at the first refused block there would have cost up to 7 further
+    failures at the real cap -- a leftover under one long block's width, filled by short ones --
+    which is information lost for no promise kept. Question order is preserved either way by the
+    caller's `sorted`, so the listing still reads against the gap list.
     """
-    groups = (
-        [index for index in range(len(questions)) if questions[index].state != "ok"],
-        [index for index in range(len(questions)) if questions[index].state == "ok"],
+    ranked = (
+        [index for index in range(len(questions)) if questions[index].state == "failed"],
+        [index for index in range(len(questions)) if questions[index].state is None],
+        [
+            index
+            for index in range(len(questions))
+            if questions[index].state is not None and questions[index].state != "failed"
+        ],
     )
     chosen: list[int] = []
     used = 0
-    for group in groups:
-        fitted_all = True
+    for group in ranked:
+        refused = False
         for index in group:
             if used + len(blocks[index]) > room:
-                fitted_all = False
-                break
+                refused = True
+                continue
             used += len(blocks[index])
             chosen.append(index)
-        if not fitted_all:
+        if refused:
             break
     return chosen
 

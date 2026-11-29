@@ -14,6 +14,8 @@ that into a red suite instead of an aside in a review.
 
 from __future__ import annotations
 
+import json
+
 from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
 from agent_container.core.tool import ErrorCategory
 
@@ -32,12 +34,12 @@ RUNS = 6
 PER_RUN = 6
 
 
-def _discover_rounds(fixture: Fixture, principal: Principal) -> int:
-    """Six plans' worth of questions, every run failed, through the store's own accessors."""
+def _discover_rounds(fixture: Fixture, principal: Principal, runs: int = RUNS) -> int:
+    """`runs` plans' worth of questions, every run failed, through the store's own accessors."""
     refs = fixture.store.index_sources(principal, ACME, fixture.acme_library)
     doc_id = refs[0].doc_id
     total = 0
-    for run in range(RUNS):
+    for run in range(runs):
         questions = fixture.store.record_questions(
             principal,
             ACME,
@@ -104,4 +106,46 @@ def test_six_discovery_runs_stay_inside_every_bound_the_store_enforces(
         coverage=locked,
     )
     assert saved.coverage == locked
-    assert len(__import__("json").dumps(locked)) < MAX_SECTION_CHARS
+    assert len(json.dumps(locked)) < MAX_SECTION_CHARS
+
+
+def test_the_serialised_coverage_does_not_grow_with_the_question_count(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The bound #41 established, stated so that losing it is a failure (#44 review).
+
+    `len(json.dumps(locked)) < MAX_SECTION_CHARS` alone cannot fail here: capped coverage
+    serialises to about 10.8 kB against a 20,000-character limit and stays there, and even the
+    *uncapped* shape is only ~12 kB at 36 questions -- it crosses the limit at roughly 60.
+    Asserting a constant under a distant ceiling is the shape of a test that cannot fail.
+
+    What actually has to hold is that the size does not depend on how many times an engagement
+    has been discovered. Measured: 10,833 characters at 36 questions and 10,837 at 108, four
+    apart. Remove the gap cap and the same two points are 12,177 and 67,283 -- which is what
+    `wb readout` dying at roughly 60 questions looked like before #41.
+    """
+    first_total = _discover_rounds(fixture, analyst, RUNS)
+    small = len(json.dumps(_locked_coverage(fixture, analyst)))
+
+    third_total = first_total + _discover_rounds(fixture, analyst, RUNS * 2)
+    assert third_total == 3 * first_total
+    large = len(json.dumps(_locked_coverage(fixture, analyst)))
+
+    # Flat, not merely "under the ceiling": three times the questions, the same bytes.
+    assert abs(large - small) < 64, (small, large)
+    assert large < MAX_SECTION_CHARS
+
+    # And the store still takes it, which is the call that raised before #41.
+    fixture.store.save_readout(
+        analyst,
+        ACME,
+        maturity=[],
+        outcomes=[],
+        roadmap=[],
+        coverage=_locked_coverage(fixture, analyst),
+    )
+
+
+def _locked_coverage(fixture: Fixture, principal: Principal) -> dict[str, object]:
+    evidence = collect_evidence(fixture.store, fixture.config, principal, ACME)
+    return ReadoutTemplate()._lock_coverage({}, evidence)
