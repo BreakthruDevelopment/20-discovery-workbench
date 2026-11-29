@@ -91,6 +91,11 @@ class SourceText:
     text: str
     truncated: bool
     unread_reason: str | None = None
+    #: Whether the **caller's** `max_chars` did the trimming, as opposed to one of the library's
+    #: own byte caps. A caller that holds a budget of its own needs to tell the two apart to
+    #: explain the trim: only it knows where its number came from. `truncated` says that text was
+    #: withheld; this says who withheld it.
+    allowance_trimmed: bool = False
 
 
 def _servable_name(path: Path) -> bool:
@@ -345,12 +350,31 @@ class SourceLibrary:
         except (OSError, RuntimeError) as exc:
             raise SourceUnreadable("a document under the source root could not be read") from exc
 
-    def read(self, relative_path: str) -> SourceText:
-        """Serve one document as text, trimmed to the caps, with the trim stated.
+    def read(self, relative_path: str, *, max_chars: int | None = None) -> SourceText:
+        """Serve one document as text, trimmed to the caps and to `max_chars`, with the trim stated.
 
-        The per-run cap is spent by what is actually served, so a trimmed read spends only the
-        bytes it handed back.
+        The per-run cap is spent by **what this call hands back**, and `max_chars` is part of that:
+        a caller with a budget of its own passes it here instead of trimming the returned text
+        afterwards, so the run cap is not spent on characters nobody is shown. Before #12 it was:
+        `ReadDocumentTool` trimmed again to its own per-answer share, and the run cap had already
+        been charged for the full served prefix, so six specialists reading a distinct 120,000-byte
+        document each exhausted the 400,000-byte run cap during the fourth read although the six
+        could collectively receive at most 120,000 characters.
+
+        The charge is the UTF-8 length of the text returned, which is also why it can be slightly
+        below the bytes read from disk even with no `max_chars`: a CRLF document loses a byte per
+        line to newline normalisation, and a cut multi-byte character at a byte boundary is dropped
+        by `_decode_prefix`. Charging for delivered text rather than for read bytes is the point of
+        the change, and the charge can never exceed what the byte caps already allowed.
+
+        `max_chars` bounds characters while the caps bound bytes, deliberately: a caller's budget
+        is what it will put in front of a model, and that is counted in characters.
         """
+        if max_chars is not None and max_chars < 1:
+            # A caller that has nothing left to spend must not call this: a zero allowance would
+            # charge nothing, serve nothing and still read the file. `ReadDocumentTool` answers
+            # NOT READ from its own `_allowance()` before reaching here.
+            raise InvalidInput("a read allowance is at least 1 character")
         relative, raw = self._read_bytes(relative_path)
         doc_id = document_id(self._engagement_id, relative)
         total = len(raw)
@@ -389,13 +413,26 @@ class SourceLibrary:
         except UnicodeDecodeError as exc:
             raise SourceUnreadable("a document under the source root is not valid UTF-8") from exc
 
-        self._bytes_served += len(served)
+        # Normalise before trimming to `max_chars`, so the caller's allowance counts the characters
+        # it will actually be handed rather than CR bytes that are about to disappear.
+        text = _normalise_newlines(text)
+        allowance_trimmed = False
+        if max_chars is not None and len(text) > max_chars:
+            allowance_trimmed = True
+            reasons.append(
+                f"trimmed to the first {max_chars} characters by the caller's read allowance"
+            )
+            text = text[:max_chars]
+
+        # The charge, and the only place `_bytes_served` moves: what was handed back, encoded.
+        self._bytes_served += len(text.encode("utf-8"))
         return SourceText(
             doc_id=doc_id,
             path=relative,
-            text=_normalise_newlines(text),
-            truncated=total > allowance,
+            text=text,
+            truncated=total > allowance or allowance_trimmed,
             unread_reason="; ".join(reasons) or None,
+            allowance_trimmed=allowance_trimmed,
         )
 
     def verify_quote(self, relative_path: str, quote: str) -> bool:
