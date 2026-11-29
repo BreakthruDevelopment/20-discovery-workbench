@@ -4,7 +4,7 @@
 
 **Live:** https://app20.breakthruventures.ai — `GET /healthz` and `GET /` · **Runs on:** AWS · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag in [`pyproject.toml`](pyproject.toml). Nothing is imported from apps 18 or 19. · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os): the **discover** stage of the AWS demo track (apps 17 to 20).
 
-There is no web UI. The demo is the `wb` command line. The live surface is two read-only endpoints: `GET /healthz` and `GET /`, which serves the exam-coverage map.
+There is no web UI. The demo is the `wb` command line. The live surface is two read-only endpoints: `GET /healthz` (served on `/api/health` too, which is the path the platform health-checks) and `GET /`, which serves the exam-coverage map.
 
 ## What it does
 
@@ -113,7 +113,16 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 
 **What is deliberately not deployed.** The store is a SQLite file ([`store.py`](workbench/core/store.py)) and a Lambda's filesystem does not outlive an invoke, so the deployed surface is the two read-only endpoints and nothing else: no engagement is created, read or finalised over HTTP. The shared stack hands every app a Postgres `DATABASE_URL` and a `BETTER_AUTH_SECRET`; this app uses neither. The workbench itself is the `wb` command line, run against a local store.
 
-After a deploy, `scripts/smoke.sh --url https://app20.breakthruventures.ai` checks `/healthz` and `/`.
+After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins:
+
+```bash
+scripts/smoke.sh --url https://app20.breakthruventures.ai --build sha-d5358ad
+```
+
+It checks three paths — `/healthz`, its `/api/health` alias (the path the deployer curls, and the one whose non-200 wedges the deployer for every AWS app) and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
+
+- `/healthz` carries a `build:` line beside `version:`. The version is the same string on every commit, so it matches an arbitrarily old build; `build:` is `APP_VERSION`, which the stack sets to the deployed image tag. `--build` fails the smoke when the two differ, and says so when it is omitted rather than passing in silence.
+- `GET /` is compared byte for byte against this checkout's [`workbench/cli/exam_coverage.txt`](workbench/cli/exam_coverage.txt), line numbers included — a `grep` for the statement ids passes against a map whose lines have all moved.
 
 ## Develop
 
@@ -122,7 +131,7 @@ uv sync --locked
 uv run --frozen ruff check . && uv run --frozen ruff format --check .
 uv run --frozen mypy --strict
 uv run --frozen pytest
-scripts/smoke.sh          # replay demo, twice, output compared
+uv run --frozen scripts/smoke.sh   # replay demo, twice, output compared
 ```
 
 See [`AGENTS.md`](AGENTS.md) for the repo rules.
@@ -131,9 +140,9 @@ See [`AGENTS.md`](AGENTS.md) for the repo rules.
 
 1. Run `uv run wb demo --principal lead-parrott --role lead`. It uses replay, with no network or credentials.
 2. Under `sources:`, the 8 documents of the engagement are listed with sizes. The manifest (the answer key) is not among them.
-3. Under `discover:`, find `5 question(s), 4 answered, 1 failed` and `GAP q5 (process): transient, retryable=true`. One subagent failed, and the run still finished (5.3). The `unread` lines show trimming stated, not silent (1.3).
+3. Under `discover:`, find `5 question(s), 4 answered, 1 failed` and `GAP  q5 (process): transient, retryable=true`. One subagent failed, and the run still finished (5.3). The `unread` lines show trimming stated, not silent (1.3).
 4. Under `readout:`, coverage is printed first. Then `conflicts: 1` shows the procurement lead's "zero duplicate payments" next to ticket HLP-4901, with both quotes kept (5.6).
 5. Under `maturity:`, find `exception handling: level unknown` with `claims: none`. No verified claim means no number.
 6. Under `trace:`, claim `id-0007` is `verified: false`: "the quote is not present verbatim in the document it names". The fabricated quote never reached the readout.
 7. Under `finalise:`, the first attempt is refused (`coverage_gaps_present`). The second, with `accept_gaps: true`, is recorded as `finalised_by: lead-parrott`.
-8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.
+8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version, the deployed build and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.

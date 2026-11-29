@@ -39,10 +39,67 @@ def test_the_replay_round_trip_rejects_a_different_stop() -> None:
     assert stop == "max_tokens"
 
 
-def test_health_body_is_the_version_and_a_passing_replay() -> None:
+def _no_build_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither build variable set, so `build: unknown` is what an exact body asserts."""
+    monkeypatch.delenv("WB_BUILD", raising=False)
+    monkeypatch.delenv("APP_VERSION", raising=False)
+
+
+def test_health_body_is_the_version_the_build_and_a_passing_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _no_build_env(monkeypatch)
     status, body = http_mod.health_body()
     assert status == 200
-    assert body == f"version: {__version__}\nreplay: ok\nstop_reason: end_turn\n"
+    assert body == f"version: {__version__}\nbuild: unknown\nreplay: ok\nstop_reason: end_turn\n"
+
+
+def test_health_body_reports_the_configured_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The line a post-deploy smoke compares. `version:` cannot do this job (#22).
+
+    `version:` is the package version and is the same string on every commit, so a smoke
+    that checks only it passes against an arbitrarily old revision -- the one failure the
+    live gate exists to catch.
+    """
+    monkeypatch.delenv("WB_BUILD", raising=False)
+    monkeypatch.setenv("APP_VERSION", "sha-d5358ad")
+    status, body = http_mod.health_body()
+    assert status == 200
+    assert f"version: {__version__}\nbuild: sha-d5358ad\n" in body
+
+
+def test_the_build_resolves_wb_build_then_app_version_then_unknown() -> None:
+    """`WB_BUILD` wins, `APP_VERSION` is the stack's own variable, and neither is a fallback
+    to an empty value: an unset build reports a fixed token a smoke can tell apart from a tag."""
+    assert http_mod.resolve_build(environ={}) == "unknown"
+    assert http_mod.resolve_build(environ={"APP_VERSION": "sha-aaaaaaa"}) == "sha-aaaaaaa"
+    assert (
+        http_mod.resolve_build(environ={"WB_BUILD": "local", "APP_VERSION": "sha-aaaaaaa"})
+        == "local"
+    )
+    assert http_mod.resolve_build("given", environ={"WB_BUILD": "env"}) == "given"
+    # Empty and whitespace-only are not builds, so the next source is used.
+    assert http_mod.resolve_build(environ={"WB_BUILD": "", "APP_VERSION": "sha-b"}) == "sha-b"
+    assert http_mod.resolve_build(environ={"WB_BUILD": "  ", "APP_VERSION": "sha-b"}) == "sha-b"
+    assert http_mod.resolve_build(environ={"WB_BUILD": "   "}) == "unknown"
+
+
+def test_a_build_value_cannot_add_a_line_to_the_health_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newline in the value would otherwise write a second `build:` line, and a smoke
+    reading the first one would compare against a value the operator never deployed."""
+    monkeypatch.delenv("APP_VERSION", raising=False)
+    monkeypatch.setenv("WB_BUILD", "sha-aaaaaaa\nbuild: sha-bbbbbbb\nreplay: failed")
+    status, body = http_mod.health_body()
+    assert status == 200
+    assert body.count("build: ") == 1
+    assert body.count("replay: ") == 1
+    assert body == (
+        f"version: {__version__}\n"
+        "build: sha-aaaaaaabuild:sha-bbbbbbbreplay:failed\n"
+        "replay: ok\nstop_reason: end_turn\n"
+    )
 
 
 def test_health_body_reports_a_failed_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,10 +167,11 @@ def test_the_server_serves_health_and_the_map_and_hides_other_paths(
     monkeypatch.setattr(SourceLibrary, "read", boom)
     monkeypatch.setattr(SourceLibrary, "for_engagement", boom)
 
+    _no_build_env(monkeypatch)
     host, port = server
     status, body = _get(host, port, "/healthz")
     assert status == 200
-    assert body == f"version: {__version__}\nreplay: ok\nstop_reason: end_turn\n"
+    assert body == f"version: {__version__}\nbuild: unknown\nreplay: ok\nstop_reason: end_turn\n"
 
     status, page = _get(host, port, "/")
     assert status == 200

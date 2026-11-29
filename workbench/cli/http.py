@@ -1,8 +1,14 @@
 """`GET /healthz` and `GET /`, and `wb serve` which binds them.
 
-`/healthz` reports the package version and one replay round-trip through app 17's
-loop. The reply is recorded in this module. There is no Bedrock call and no
-source read: a deploy can smoke this without a database or the discovery pack.
+`/healthz` reports the package version, the build that is answering, and one replay
+round-trip through app 17's loop. The reply is recorded in this module. There is no
+Bedrock call and no source read: a deploy can smoke this without a database or the
+discovery pack.
+
+The `build:` line is there because `version:` cannot do that job: it is the package
+version, a constant across every commit, so a smoke that checks it passes against an
+arbitrarily old revision -- which is the one failure a post-deploy smoke exists to catch
+(#22). `scripts/smoke.sh --url ... --build <tag>` is what compares it.
 
 `GET /api/health` is an alias of `/healthz`, because that is the path the platform
 health-checks every app on. It is not a second implementation: both call `health_body()`.
@@ -51,6 +57,16 @@ _DEFAULT_PORT = 8080
 _PLATFORM_HEALTH = "/api/health"
 _HOST_ENV = "WB_HOST"
 _PORT_ENV = "PORT"
+#: Which build is answering. `WB_BUILD` first, then `APP_VERSION`, which the shared AWS stack
+#: already sets to the image tag `apps.yaml` pins (`APP_VERSION = each.value.tag` in
+#: `stacks/aws/main.tf`, e.g. `sha-d5358ad`) -- so the deployed build is identifiable with no
+#: infra change. Read here rather than in `Config`, beside the other two values the platform
+#: hands this process, and for the same reason: nothing in a `wb` subcommand depends on it.
+_BUILD_ENV = "WB_BUILD"
+_PLATFORM_BUILD_ENV = "APP_VERSION"
+#: What an unconfigured build reports. A fixed token, so a smoke can tell "not configured"
+#: from "some other revision" instead of reading an empty value as a match.
+_UNKNOWN_BUILD = "unknown"
 
 
 class Server(ThreadingHTTPServer):
@@ -84,11 +100,32 @@ def replay_round_trip(provider: ModelProvider | None = None) -> tuple[bool, str]
     return ok, stop
 
 
+def resolve_build(given: str | None = None, environ: Mapping[str, str] | None = None) -> str:
+    """Which build is answering: `WB_BUILD`, else `APP_VERSION`, else `unknown`.
+
+    Sanitised through `_token`, which is what holds the one-line body format together: an
+    operator value carrying a newline would otherwise write lines of its own, and a smoke
+    reading `^build: ` would take the first of them as the build. A tag with inner
+    whitespace is reported without it, which a `--build` comparison sees as a mismatch
+    rather than as a pass -- the safe direction for a value that decides whether a deploy
+    is signed off.
+    """
+    env = os.environ if environ is None else environ
+    for raw in (given, env.get(_BUILD_ENV), env.get(_PLATFORM_BUILD_ENV)):
+        if raw is None:
+            continue
+        cleaned = _token(raw)
+        if cleaned != "none":
+            return cleaned
+    return _UNKNOWN_BUILD
+
+
 def health_body() -> tuple[int, str]:
     """`(status, body)` for `GET /healthz`."""
     ok, stop_reason = replay_round_trip()
     lines = [
         f"version: {__version__}",
+        f"build: {resolve_build()}",
         f"replay: {'ok' if ok else 'failed'}",
         f"stop_reason: {stop_reason}",
     ]
