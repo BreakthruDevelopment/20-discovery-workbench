@@ -630,3 +630,48 @@ def test_an_unbounded_read_charges_only_the_text_it_returns(tmp_path: Path) -> N
     assert served.text == "one\ntwo\nthree\n"
     assert served.allowance_trimmed is False
     assert library.bytes_served == len("one\ntwo\nthree\n")  # 14, not the 17 bytes on disk
+
+
+def test_a_multibyte_document_is_charged_in_bytes_not_characters(tmp_path: Path) -> None:
+    """The run cap is a **byte** cap under a **character** allowance, and the charge respects that.
+
+    Counting the allowance in characters while charging in bytes is the deliberate asymmetry in
+    `read()`: a caller's budget is what it will put in front of a model, which is characters, but
+    the run cap bounds bytes. With an ASCII fixture the two are the same number, so an ASCII-only
+    suite cannot tell them apart -- a charge of `len(text)` instead of `len(text.encode())` passed
+    every other test here. A CJK document is where it shows: three bytes a character.
+
+    It also records the consequence, which is real and conservative: a CJK pack buys about a third
+    the delivered text per byte of run cap. That is unchanged by #12 and is the safe direction.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "cjk.md").write_text("中" * 40_000, encoding="utf-8")
+    library = _library(root, file_cap=120_000, run_cap=400_000)
+
+    served = library.read("cjk.md", max_chars=20_000)
+
+    assert len(served.text) == 20_000  # characters, as the caller asked
+    assert library.bytes_served == 60_000  # bytes, as the cap counts
+    assert library.run_bytes_remaining == 340_000
+
+
+def test_the_allowance_counts_characters_the_caller_is_actually_handed(tmp_path: Path) -> None:
+    """Normalise newlines *before* the allowance trim, not after.
+
+    The other order looks equivalent and is not: it would count CR bytes that are about to
+    disappear against the caller's allowance, so a CRLF document would hand back fewer characters
+    than were asked for -- about one fewer per line. Reversing the two lines passed every other
+    test here, because the CRLF fixture passes no `max_chars` and the bounded fixtures hold no
+    CRLF; this is the intersection.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "crlf.md").write_bytes(b"line\r\n" * 500)  # 3,000 bytes, 2,500 characters once LF
+    library = _library(root, file_cap=120_000, run_cap=400_000)
+
+    served = library.read("crlf.md", max_chars=1_000)
+
+    assert len(served.text) == 1_000  # exactly the allowance, not 1,000 less one CR per line
+    assert "\r" not in served.text
+    assert library.bytes_served == 1_000
