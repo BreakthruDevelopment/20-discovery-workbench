@@ -84,6 +84,17 @@ def test_the_build_resolves_wb_build_then_app_version_then_unknown() -> None:
     assert http_mod.resolve_build(environ={"WB_BUILD": "   "}) == "unknown"
 
 
+def test_the_longest_deployable_tag_is_not_truncated() -> None:
+    """A truncated build reads as a mismatch, so truncating a legal tag would fail a correct
+    deploy. 128 characters is the longest tag a registry accepts; `_token`'s default 64 is not
+    (Codex, PR #43). Beyond 128 it still truncates, which fails loudly rather than matching."""
+    longest = "sha-" + "a" * 124
+    assert len(longest) == 128
+    assert http_mod.resolve_build(environ={"APP_VERSION": longest}) == longest
+    too_long = "sha-" + "a" * 200
+    assert http_mod.resolve_build(environ={"APP_VERSION": too_long}) != too_long
+
+
 def test_a_build_value_cannot_add_a_line_to_the_health_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

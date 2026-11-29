@@ -64,6 +64,10 @@ _PORT_ENV = "PORT"
 #: hands this process, and for the same reason: nothing in a `wb` subcommand depends on it.
 _BUILD_ENV = "WB_BUILD"
 _PLATFORM_BUILD_ENV = "APP_VERSION"
+#: `_token`'s own default is 64, which would truncate a legal image tag -- and a truncated
+#: build reads as a mismatch, so `--build` would reject a correctly deployed one. 128 is the
+#: longest tag a registry accepts, so nothing deployable is cut. (Codex, PR #43.)
+_BUILD_LIMIT = 128
 #: What an unconfigured build reports. A fixed token, so a smoke can tell "not configured"
 #: from "some other revision" instead of reading an empty value as a match.
 _UNKNOWN_BUILD = "unknown"
@@ -114,7 +118,7 @@ def resolve_build(given: str | None = None, environ: Mapping[str, str] | None = 
     for raw in (given, env.get(_BUILD_ENV), env.get(_PLATFORM_BUILD_ENV)):
         if raw is None:
             continue
-        cleaned = _token(raw)
+        cleaned = _token(raw, limit=_BUILD_LIMIT)
         if cleaned != "none":
             return cleaned
     return _UNKNOWN_BUILD

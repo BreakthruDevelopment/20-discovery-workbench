@@ -116,7 +116,8 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
 
 ```bash
-scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"   # $TAG = apps.yaml's `tag:`
+TAG=sha-d5358ad   # whatever apps.yaml pins for app20 at the time, not a fixed value
+scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"
 ```
 
 **Until the deployed tag is this commit or later, that command fails** with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked. The live gate is red until the next deploy picks up a tag carrying the `build:` line.
@@ -147,4 +148,4 @@ See [`AGENTS.md`](AGENTS.md) for the repo rules.
 5. Under `maturity:`, find `exception handling: level unknown` with `claims: none`. No verified claim means no number.
 6. Under `trace:`, claim `id-0007` is `verified: false`: "the quote is not present verbatim in the document it names". The fabricated quote never reached the readout.
 7. Under `finalise:`, the first attempt is refused (`coverage_gaps_present`). The second, with `accept_gaps: true`, is recorded as `finalised_by: lead-parrott`.
-8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version, the deployed build and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.
+8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version, the build that answered (a `build:` line from the deploy after [#43](https://github.com/BreakthruDevelopment/20-discovery-workbench/pull/43); `unknown` before it) and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.
