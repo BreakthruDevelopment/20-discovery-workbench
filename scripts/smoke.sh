@@ -66,9 +66,11 @@ if [[ "${1:-}" == "--url" ]]; then
     echo "smoke: build $build answered; pass --build to check it against the deployed tag" >&2
   fi
 
-  # /api/health too: that is the path deploy/aws.sh curls after the deploy, and it exits 3
-  # on any non-200 under DEPLOY_STRICT_HEALTH=1. Checking only /healthz would leave the
-  # live smoke green while the gate the deployer actually runs was failing.
+  # /api/health too: that is the path deploy/aws.sh curls after applying. It re-checks every
+  # ten seconds against the deployer's HEALTH_WAIT_SECONDS=150 and only then exits 3, under
+  # DEPLOY_STRICT_HEALTH=1 -- which costs that commit three re-attempts 25 minutes apart, and
+  # fails the run for every AWS app in it. Checking only /healthz would leave the live smoke
+  # green while the gate the deployer actually runs was failing.
   alias_health=$(curl -fsS --max-time 30 "$base/api/health")
   [[ "$alias_health" == "$health" ]] || fail "/api/health answered a different body than /healthz"
 
