@@ -8,11 +8,14 @@ the message.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
 
 from workbench.core.config import SYNTHESIS_INPUT_CAP
 from workbench.core.store import Claim
 from workbench.readout.evidence import (
+    _STATES_NOTE_ROOM,
     AdmittedClaim,
     Evidence,
     QuestionView,
@@ -26,11 +29,13 @@ from workbench.readout.template import ReadoutTemplate
 CAP = min(SYNTHESIS_INPUT_CAP, MAX_USER_MESSAGE_CHARS)
 
 
-def _question(seq: int, state: str | None = "ok", *, claims: int = 1) -> QuestionView:
+def _question(
+    seq: int, state: str | None = "ok", *, claims: int = 1, text: str | None = None
+) -> QuestionView:
     return QuestionView(
         question_id=f"q{seq}",
         seq=seq,
-        text=f"question {seq} " + "word " * 80,
+        text=f"question {seq} " + "word " * 80 if text is None else text,
         state=state,
         verified_claims=claims,
         error_category="throttled" if state == "failed" else None,
@@ -130,3 +135,99 @@ def test_a_list_within_the_cap_says_nothing_was_left_out() -> None:
     document = coverage_document((_question(1, None, claims=0),))
     assert document["gaps_omitted"] == 0
     assert not any("further gap" in line for line in _coverage_lines(document))
+
+
+def test_a_small_ok_state_never_takes_room_a_failed_state_was_refused() -> None:
+    """The finding this file's ordering exists to prevent (#42, finding 1).
+
+    Nine failed runs with long question text and ten `ok` runs with short text. The failed
+    blocks are ~460 characters and do not all fit; the `ok` blocks are ~60 and would. Before
+    the fix, the loop skipped the failed block that did not fit and kept going, so **two `ok`
+    runs were listed while a failed run sat behind a count** -- the inverse of "a failed run is
+    the thing synthesis must not lose".
+    """
+    failed = [_question(seq, "failed") for seq in range(1, 10)]
+    short = [_question(seq, "ok", text=f"short {seq}") for seq in range(10, 20)]
+    questions = [*failed, *short]
+    message, _shown, _omitted = build_message(questions, _admitted(2), cap=CAP)
+
+    listed_failed = message.count("state=failed")
+    # The room is genuinely too small for all nine, or this test proves nothing.
+    assert 0 < listed_failed < 9
+    # And not one `ok` run was listed in the room the ninth failure could not use.
+    assert "state=ok" not in message
+    left_out = len(questions) - message.count("- seq=")
+    assert left_out == 9 - listed_failed + len(short)
+    assert f"[RUN STATES TRUNCATED: {left_out} further question(s)" in message
+    assert "not a statement that they succeeded" in message
+
+
+def test_the_truncation_note_has_room_reserved_and_is_never_itself_cut() -> None:
+    """`_STATES_NOTE_ROOM` is what keeps the note inside the cap. At 0 the note is the thing
+    the cap cuts, so the message would truncate states without saying it had (#42, finding 2).
+    """
+    assert _STATES_NOTE_ROOM >= 160
+    questions = tuple(_question(seq) for seq in range(1, 61))
+    message, _shown, _omitted = build_message(questions, _admitted(40), cap=CAP)
+    assert len(message) <= CAP
+    note = f"[RUN STATES TRUNCATED: {60 - message.count('- seq=')} further question(s)"
+    assert note in message
+    # The whole sentence survives, not a prefix of it: the states note, the claims note and
+    # the final newline all have to fit after the last block that was admitted.
+    assert "this is not a statement that they succeeded.]\n" in message
+    assert message.endswith("\n")
+
+
+def test_listed_states_keep_question_order_even_when_failed_runs_come_last() -> None:
+    """`sorted(chosen)` in `build_message` is what makes the listing read in question order
+    while the *choosing* is failed-first. Without it the blocks come out in packing order,
+    so a reader cannot line the states up against the gaps (#42, finding 2).
+    """
+    questions = [
+        _question(1, "ok", text="first"),
+        _question(2, "failed", text="second"),
+        _question(3, "ok", text="third"),
+        _question(4, "failed", text="fourth"),
+    ]
+    message, _shown, _omitted = build_message(questions, _admitted(1), cap=CAP)
+    assert message.count("- seq=") == 4
+    seqs = [int(part[0]) for part in message.split("- seq=")[1:]]
+    assert seqs == [1, 2, 3, 4]
+
+
+def test_no_questions_at_all_says_none_recorded() -> None:
+    """The `- none recorded` arm. Without it the RUN STATES section is empty, which reads as
+    "no runs failed" rather than "nothing has been discovered yet" (#42, finding 2)."""
+    message, shown, omitted = build_message((), _admitted(1), cap=CAP)
+    assert "RUN STATES:\n- none recorded\n" in message
+    assert "RUN STATES TRUNCATED" not in message
+    # The claims section still works beside it.
+    assert shown == frozenset({"C1"})
+    assert omitted == 0
+
+
+def test_a_gap_the_sanitiser_drops_is_still_counted_as_omitted() -> None:
+    """`_lock_coverage` sanitises after the cap, so a dropped gap was missing from both the
+    list and the count -- a readout reporting fewer gaps than were recorded (#42, finding 3).
+    """
+    questions = tuple(_question(seq, None, claims=0) for seq in range(1, 41))
+    # A question id the sanitiser refuses (`safe_token` returns empty), which store-generated
+    # ids never are -- hence the lock, not the store, is where this is held.
+    broken = replace(questions[0], question_id="  ")
+    questions = (broken, *questions[1:])
+    evidence = Evidence(
+        admitted=(),
+        shown_labels=frozenset(),
+        questions=questions,
+        message="evidence",
+        omitted_claims=0,
+    )
+    locked = ReadoutTemplate()._lock_coverage({}, evidence)
+    gaps = locked["gaps"]
+    assert isinstance(gaps, list)
+    assert len(gaps) == MAX_GAPS - 1
+    assert "" not in {gap["question_id"] for gap in gaps}
+    # 40 recorded, 32 within the cap, one of those dropped by the sanitiser: 8 beyond the cap
+    # plus the dropped one. Nothing is reported as covered that was not.
+    assert locked["gaps_omitted"] == (40 - MAX_GAPS) + 1
+    assert f"  {(40 - MAX_GAPS) + 1} further gap(s) not listed here" in _coverage_lines(locked)

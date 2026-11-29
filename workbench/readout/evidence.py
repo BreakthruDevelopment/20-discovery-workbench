@@ -119,7 +119,8 @@ def build_message(
     Each section gets its own share of the cap, so neither crowds the other out. Run states may
     use at most half of what is left after the fixed preamble; claims get the rest, plus any of
     the states' half the states did not need. When states overflow their share, the ones that
-    are not `ok` are listed first (a failed run is the thing synthesis must not lose), and a
+    are not `ok` are listed first (a failed run is the thing synthesis must not lose), nothing
+    is listed in the room a state that did not fit was refused (see `_choose_states`), and a
     line says how many were left out. Once one claim does not fit, the rest are omitted too: the
     listed claims are a prefix, and a note says how many were left out.
     """
@@ -195,15 +196,38 @@ def _state_block(question: QuestionView) -> str:
 def _choose_states(
     questions: Sequence[QuestionView], blocks: Sequence[str], room: int
 ) -> list[int]:
-    """Indexes of the states that fit in `room`: every one if they fit, else non-`ok` first."""
-    order = sorted(range(len(questions)), key=lambda i: (questions[i].state == "ok", i))
+    """Indexes of the states that fit in `room`: every one if they fit, else non-`ok` first.
+
+    Packed in two groups, non-`ok` first, and **a block that does not fit ends the packing**.
+    Nothing after it is allowed into the room it was refused.
+
+    That `break` is the point of this function. With a `continue` -- skip what does not fit and
+    keep going -- a small `ok` block takes room a larger `failed` block could not use, which is
+    the inverse of the ordering this section exists to protect. Measured at the real 8,000
+    character cap, with 9 failed runs carrying long question text (462-character blocks) and 10
+    `ok` runs carrying short text (56-character blocks): 8 of the 9 failed runs listed **and 2
+    `ok` runs listed**, with the ninth failure behind a count. A failed run is the thing
+    synthesis must not lose, so an `ok` run never takes its place.
+
+    The same rule inside a group keeps the listing in question order: the earliest runs of a
+    kind are the ones listed, rather than whichever happen to be small.
+    """
+    groups = (
+        [index for index in range(len(questions)) if questions[index].state != "ok"],
+        [index for index in range(len(questions)) if questions[index].state == "ok"],
+    )
     chosen: list[int] = []
     used = 0
-    for index in order:
-        if used + len(blocks[index]) > room:
-            continue
-        used += len(blocks[index])
-        chosen.append(index)
+    for group in groups:
+        fitted_all = True
+        for index in group:
+            if used + len(blocks[index]) > room:
+                fitted_all = False
+                break
+            used += len(blocks[index])
+            chosen.append(index)
+        if not fitted_all:
+            break
     return chosen
 
 
