@@ -59,7 +59,7 @@ _HOST_ENV = "WB_HOST"
 _PORT_ENV = "PORT"
 #: Which build is answering. `WB_BUILD` first, then `APP_VERSION`, which the shared AWS stack
 #: already sets to the image tag `apps.yaml` pins (`APP_VERSION = each.value.tag` in
-#: `stacks/aws/main.tf`, e.g. `sha-d5358ad`) -- so the deployed build is identifiable with no
+#: `stacks/aws/main.tf`, e.g. `sha-<short commit>`) -- so the deployed build is identifiable with no
 #: infra change. Read here rather than in `Config`, beside the other two values the platform
 #: hands this process, and for the same reason: nothing in a `wb` subcommand depends on it.
 _BUILD_ENV = "WB_BUILD"
