@@ -68,8 +68,9 @@ if [[ "${1:-}" == "--url" ]]; then
 
   # /api/health too: that is the path deploy/aws.sh curls after applying. It re-checks every
   # ten seconds against the deployer's HEALTH_WAIT_SECONDS=150 and only then exits 3, under
-  # DEPLOY_STRICT_HEALTH=1 -- which costs that commit three re-attempts 25 minutes apart, and
-  # fails the run for every AWS app in it. Checking only /healthz would leave the live smoke
+  # DEPLOY_STRICT_HEALTH=1 -- which costs that commit two re-attempts 25 minutes apart (three
+  # attempts in all) and fails the run for every AWS app in it. Checking only /healthz would
+  # leave the live smoke
   # green while the gate the deployer actually runs was failing.
   alias_health=$(curl -fsS --max-time 30 "$base/api/health")
   [[ "$alias_health" == "$health" ]] || fail "/api/health answered a different body than /healthz"
