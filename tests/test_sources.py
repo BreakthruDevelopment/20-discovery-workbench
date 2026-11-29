@@ -6,6 +6,7 @@ The symlink fixture is built here, at test time: the committed pack contains no 
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -494,3 +495,60 @@ def test_the_factory_derives_the_root_and_the_label_together(fixture: Fixture) -
     library = Library.for_engagement(fixture.config, ACME)
     assert library.engagement_id == ACME
     assert library.root == fixture.config.engagement_sources_root(ACME).resolve()
+
+
+def test_verify_quote_has_no_caller_outside_the_two_rules() -> None:
+    """Pin `verify_quote`'s call sites, which are its real access control.
+
+    Its docstring says the bool return is not the defence: the defence is that no caller lets a
+    requester choose the document or ask about a quote of its own, and each of the three below
+    keeps that for a reason specific to it. A fourth caller is not necessarily wrong, but it is a
+    decision about an oracle and must not arrive as a side effect of some other change -- which is
+    what this test exists to prevent. #19 was filed because the docstring had drifted to naming one
+    caller when there were three; a count in prose is what drifts, so the count lives here.
+
+    Read from source rather than by patching the method: a monkeypatched counter would see only the
+    call sites some test happens to exercise, and the ones that matter are the ones nobody ran.
+    Parsed rather than grepped, because `.verify_quote(` appears in prose too -- this test's own
+    docstring is one -- and a phantom caller is as bad as a missed one. It collects every
+    `verify_quote` **attribute**, not only a call, so binding the method and calling it later
+    (`checker = library.verify_quote`) counts as the call site it is.
+
+    **What it does and does not catch**, measured by sabotage rather than assumed:
+
+    * A fourth shipped caller: **caught**.
+    * A *removed* caller: **caught**, which is the direction worth having -- deleting
+      `evidence.py`'s re-check, 20.5's central provenance rule, drops the module out of the set.
+      Two tests in `test_readout_provenance.py` catch that sabotage as well, so this test is a
+      second line there rather than the only one.
+    * A caller added as `getattr(library, "verify" + "_quote")(...)`: **not caught**. The name
+      exists only as a string, so no `verify_quote` attribute appears in the syntax tree. A
+      deliberate limit -- catching it needs an import graph, and nobody writes that line by
+      accident, which is all this test claims to stop. Note the asymmetry: hiding an *existing*
+      call that way is still caught, because its module drops out of the expected set.
+
+    It reads only `workbench/`. The two other non-test modules in the tree
+    (`scripts/coverage_map.py`, `sources/acme-p2p/generate.py`) hold neither a store nor a library,
+    so a call from either could not resolve a path under `assert_can` in the first place.
+    """
+    package = Path(__file__).resolve().parent.parent / "workbench"
+    modules = sorted(package.rglob("*.py"))
+    assert modules, "no modules found: the test would pass by finding nothing"
+    callers = set()
+    for module in modules:
+        tree = ast.parse(module.read_text(encoding="utf-8"), filename=str(module))
+        for node in ast.walk(tree):
+            # Any attribute access, not just a call: `checker = library.verify_quote` reaches the
+            # method as surely as calling it on the spot. The definition in `core/sources.py` is a
+            # `FunctionDef`, not an attribute, so the method's own module does not self-register.
+            if isinstance(node, ast.Attribute) and node.attr == "verify_quote":
+                callers.add(module.relative_to(package).as_posix())
+    assert callers == {
+        # Writes the `verified` flag; the only caller that sees a model's proposed quote, bounded
+        # at MAX_FINDINGS per question by the coordinator's tool surface, not by the store.
+        "core/store.py",
+        # Re-checks a stored quote before synthesis reads it (20.5's provenance rule).
+        "readout/evidence.py",
+        # `wb trace`, re-checking a stored quote for a human.
+        "cli/readout.py",
+    }
