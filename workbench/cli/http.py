@@ -50,10 +50,12 @@ _TEXT = "text/plain; charset=utf-8"
 _DEFAULT_HOST = "0.0.0.0"  # noqa: S104 -- a container port is the deployed surface
 _DEFAULT_PORT = 8080
 #: The path every app on the 30-apps stack is health-checked on. `deploy/aws.sh` curls it
-#: after the deploy and exits 3 on any non-200 under DEPLOY_STRICT_HEALTH=1, which the
-#: deployer Lambda sets -- and that failure also stops `last_sha`/`last_hash` advancing, so
-#: a 404 here wedges the deployer for every AWS app, not just this one. Served as an alias
-#: of /healthz rather than a second implementation.
+#: *after* applying, so a non-200 here does not stop the deploy; it makes the run exit 3
+#: under DEPLOY_STRICT_HEALTH=1, which the deployer Lambda sets, and that exit withholds
+#: `last_sha`/`last_hash`, so the same commit is re-attempted -- three attempts in all, at
+#: least 25 minutes apart -- before it is given up on, and a later commit starts that count
+#: again. One unhealthy app fails the whole run, which is every AWS app in it. Served as an
+#: alias of /healthz rather than a second implementation.
 _PLATFORM_HEALTH = "/api/health"
 _HOST_ENV = "WB_HOST"
 _PORT_ENV = "PORT"

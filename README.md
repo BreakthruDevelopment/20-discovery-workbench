@@ -120,14 +120,14 @@ TAG=sha-632125d   # whatever apps.yaml pins for app20 at the time, not a fixed v
 scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"
 ```
 
-The pinned tag above is the first deploy carrying the `build:` line, so the command works once that deploy has rolled — the deployer applies `main` of `30-apps-infra` about every ten minutes. Against an older one it fails with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked.
+The pinned tag above is the first deploy carrying the `build:` line, so the command works once that deploy has rolled — the deployer applies `main` of `30-apps-infra` about every ten minutes. Against an older deployment it fails with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked.
 
 It checks three paths — `/healthz`, its `/api/health` alias and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
 
 - `/healthz` carries a `build:` line beside `version:`. The version is the same string on every commit, so it matches an arbitrarily old build; `build:` is `APP_VERSION`, which the stack sets to the deployed image tag. `--build` fails the smoke when the two differ, and says so when it is omitted rather than passing in silence.
 - `GET /` is compared byte for byte against this checkout's [`workbench/cli/exam_coverage.txt`](workbench/cli/exam_coverage.txt), line numbers included — a `grep` for the statement ids passes against a map whose lines have all moved.
 
-`/api/health` is in that list because it is the path the deployer curls — **after** it has applied, so a non-200 there does not stop the deploy. It makes the run exit 3, the deployer withholds `last_sha`, and the same commit is re-attempted (three attempts in all, at least 25 minutes apart, in practice on the next ten-minute tick) before it is given up on; a later commit starts that count again. One unhealthy app fails the whole run, which is every AWS app in it, so this path is worth checking by hand even when `/healthz` looks fine.
+`/api/health` is one of those three paths because it is the path the deployer curls — **after** it has applied, so a non-200 there does not stop the deploy. It does not conclude a non-200 at the first try either: it re-checks every ten seconds against a `HEALTH_WAIT_SECONDS=150` budget the deployer sets, which is computed once for the whole run rather than per app, so an app that sorts late can get less of it than two and a half minutes ([`infra#101`](https://github.com/BreakthruDevelopment/30-apps-infra/issues/101)). A non-200 that survives that makes the run exit 3, the deployer withholds `last_sha`, and the same commit is re-attempted (three attempts in all, at least 25 minutes apart, in practice on the next ten-minute tick) before it is given up on; a later commit starts that count again. One unhealthy app fails the whole run, which is every AWS app in it, so this path is worth checking by hand even when `/healthz` looks fine.
 
 ## Develop
 
