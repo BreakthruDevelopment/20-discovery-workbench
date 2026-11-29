@@ -6,8 +6,10 @@ closed are decided in `workbench/core/` and `workbench/readout/`, not here.
 
 `wb readout` synthesises a draft and then renders it, coverage first. A final readout is
 rendered as stored. A sponsor never synthesises: the store's `read_readout` check is what
-admits them, and only once the engagement is final. `--live` builds a `LiveSource`, whose
-constructor is what refuses anyone but a lead, before any provider is asked to speak.
+admits them, and only once the engagement is final. `--live` is refused for anyone but a lead
+by `require_live`, called here **before** the stored-final-readout return, so the refusal does
+not depend on a provider being built: `LiveSource`'s constructor calls the same function, and a
+stored final readout needs no provider at all (#18, #40). One rule, two callers, no copy.
 
 `wb trace` prints one claim, its document, its quote and the live verification result.
 `wb finalise` is the lead-only close. A failed subagent run refuses it unless `--accept-gaps`

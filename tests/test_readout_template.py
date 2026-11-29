@@ -158,6 +158,15 @@ def _proposal_for(left: Claim, right: Claim, clean: Claim) -> ProposedReadout:
 
 
 def _questions() -> tuple[QuestionView, ...]:
+    """Three questions: answered with claims, failed, never run.
+
+    `verified_claims` is set independently of whatever claims a test passes to `_evidence`,
+    because coverage is computed from this field alone -- `coverage_document` never counts the
+    admitted list. So `q-ok` carrying 2 while `_evidence(())` admits none is not a state
+    `collect_evidence` would produce; it is this helper saying "answered, and it contributed",
+    which is the case the gap list must leave out. Setting it to 0 makes `q-ok` a zero-claim
+    gap and fails the coverage tests below, which is what pins it (#42, finding 6).
+    """
     return (
         QuestionView(
             question_id="q-ok", seq=1, text="How is matching done?", state="ok", verified_claims=2

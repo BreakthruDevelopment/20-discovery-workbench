@@ -119,8 +119,9 @@ def build_message(
     Each section gets its own share of the cap, so neither crowds the other out. Run states may
     use at most half of what is left after the fixed preamble; claims get the rest, plus any of
     the states' half the states did not need. When states overflow their share, the ones that
-    are not `ok` are listed first (a failed run is the thing synthesis must not lose), and a
-    line says how many were left out. Once one claim does not fit, the rest are omitted too: the
+    are not `ok` are listed first (a failed run is the thing synthesis must not lose), no kind
+    is listed in room a more important kind was refused (see `_choose_states`), and a line says
+    how many were left out. Once one claim does not fit, the rest are omitted too: the
     listed claims are a prefix, and a note says how many were left out.
     """
     limit = max(0, cap)
@@ -195,15 +196,57 @@ def _state_block(question: QuestionView) -> str:
 def _choose_states(
     questions: Sequence[QuestionView], blocks: Sequence[str], room: int
 ) -> list[int]:
-    """Indexes of the states that fit in `room`: every one if they fit, else non-`ok` first."""
-    order = sorted(range(len(questions)), key=lambda i: (questions[i].state == "ok", i))
+    """Indexes of the states that fit in `room`: every one if they fit, else by kind.
+
+    Three groups, exactly the three ranks `coverage_document` gives its gaps: `failed`, then
+    every other non-`ok` state (a question with no run at all, and anything the store should
+    not be able to write), then `ok`. **Inside** a group every block that fits is taken, in
+    question order. **Between** groups, a block that did not fit stops the packing: a less
+    important kind is never listed in room a more important one was refused.
+
+    Both halves of that are the point.
+
+    Between groups, because the alternative is the inversion this section exists to prevent. A
+    single pass that skipped what did not fit and kept going let a small `ok` block take room a
+    larger `failed` block could not use: measured at the real 8,000-character cap with 9 failed
+    runs carrying long question text (463-character blocks) and 10 `ok` runs carrying short text
+    (63-character blocks), 8 of the 9 failed runs were listed **and 2 `ok` runs were listed**,
+    with the ninth failure behind a count. A failed run is the thing synthesis must not lose.
+    `None` is its own group for the same reason: it ranks below `failed` in coverage, so it may
+    not take a failure's room either (measured: 8 long no-run questions ahead of one long and
+    ten short failures listed the 8 no-run runs and no failure at all).
+
+    Inside a group, because every block of one kind is equally important, so listing fewer of
+    them buys nothing. Stopping at the first refused block there would have cost up to 7 further
+    failures at the real cap -- a leftover under one long block's width, filled by short ones --
+    which is information lost for no promise kept. Question order is preserved either way by the
+    caller's `sorted`, so the listing still reads against the gap list.
+    """
+    # The middle group is "neither failed nor ok", not "is None": `schema.sql` has a CHECK and
+    # `record_subagent_run` refuses anything else, so a third state is unreachable -- but if one
+    # ever arrives it belongs with the no-run questions, where `coverage_document`'s own `else`
+    # branch puts it, rather than in the group that may be dropped first.
+    ranked = (
+        [index for index in range(len(questions)) if questions[index].state == "failed"],
+        [
+            index
+            for index in range(len(questions))
+            if questions[index].state not in ("failed", "ok")
+        ],
+        [index for index in range(len(questions)) if questions[index].state == "ok"],
+    )
     chosen: list[int] = []
     used = 0
-    for index in order:
-        if used + len(blocks[index]) > room:
-            continue
-        used += len(blocks[index])
-        chosen.append(index)
+    for group in ranked:
+        refused = False
+        for index in group:
+            if used + len(blocks[index]) > room:
+                refused = True
+                continue
+            used += len(blocks[index])
+            chosen.append(index)
+        if refused:
+            break
     return chosen
 
 

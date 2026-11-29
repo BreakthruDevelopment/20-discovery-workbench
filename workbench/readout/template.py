@@ -266,12 +266,18 @@ class ReadoutTemplate(metaclass=_SkeletonMeta):
                     continue
                 gaps.append({"question_id": safe_id, "reason": one_line(reason, limit=400)})
         omitted = document["gaps_omitted"]
+        beyond_cap = omitted if isinstance(omitted, int) and omitted > 0 else 0
+        # The sanitiser above runs after the cap, so a gap it drops is missing from `gaps` and
+        # would be missing from the count as well -- a readout reporting fewer gaps than were
+        # recorded, which is the one direction coverage may never round in. Unreachable with
+        # store-generated ids; counted anyway, because this lock is what the renderer trusts.
+        sanitised_out = max(0, (len(raw_gaps) if isinstance(raw_gaps, list) else 0) - len(gaps))
         return {
             "questions_total": document["questions_total"],
             "answered": document["answered"],
             "failed": document["failed"],
             "gaps": gaps,
-            "gaps_omitted": omitted if isinstance(omitted, int) and omitted > 0 else 0,
+            "gaps_omitted": beyond_cap + sanitised_out,
         }
 
 
