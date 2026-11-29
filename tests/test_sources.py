@@ -552,3 +552,81 @@ def test_verify_quote_has_no_caller_outside_the_two_rules() -> None:
         # `wb trace`, re-checking a stored quote for a human.
         "cli/readout.py",
     }
+
+
+def test_a_bounded_read_charges_the_run_cap_for_what_it_served(tmp_path: Path) -> None:
+    """The run cap is spent by delivered characters, not by the prefix the byte caps allowed.
+
+    #12, from Codex's finding on #4: `read()` charged for every byte it served, and
+    `ReadDocumentTool` then trimmed that text again to the subagent's share, so the shared run cap
+    paid for text no specialist ever saw. Codex's own example is the second half of this test.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "big.md").write_text("x" * 3_000, encoding="utf-8")
+    library = _library(root, file_cap=3_000, run_cap=3_000)
+
+    served = library.read("big.md", max_chars=500)
+    assert len(served.text) == 500
+    # The charge, which is the whole point: 500, not the 3,000 the byte caps would have allowed.
+    assert library.bytes_served == 500
+    assert library.run_bytes_remaining == 2_500
+    # And the trim is stated rather than silent, and attributed to the caller's allowance.
+    assert served.truncated is True
+    assert served.allowance_trimmed is True
+    assert served.unread_reason is not None
+    assert "read allowance" in served.unread_reason
+
+
+def test_six_bounded_readers_do_not_exhaust_a_run_cap_they_cannot_spend(tmp_path: Path) -> None:
+    """Codex's arithmetic, as a test: six specialists, a 120,000-byte document each, a 400,000-byte
+    run cap, and at most 20,000 characters delivered to any of them.
+
+    Before #12 the fourth read exhausted the cap (3 x 120,000 = 360,000 charged, 40,000 left) and
+    the fifth and sixth specialists were served nothing at all, although the six together could
+    receive at most 120,000 characters. Now the charge is 6 x 20,000.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    for n in range(6):
+        (root / f"doc-{n}.md").write_text("x" * 120_000, encoding="utf-8")
+    library = _library(root, file_cap=120_000, run_cap=400_000)
+
+    delivered = [library.read(f"doc-{n}.md", max_chars=20_000) for n in range(6)]
+
+    assert [len(one.text) for one in delivered] == [20_000] * 6
+    assert all(one.allowance_trimmed for one in delivered)
+    assert library.bytes_served == 120_000
+    assert library.run_bytes_remaining == 280_000
+
+
+def test_a_read_allowance_below_one_character_is_refused(tmp_path: Path) -> None:
+    """A caller with nothing left to spend must answer from its own budget, not read the file.
+
+    Zero would otherwise serve nothing, charge nothing and still read from disk -- a request that
+    cannot be honoured looking like one that was.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "a.md").write_text("evidence\n", encoding="utf-8")
+    library = _library(root)
+    for refused in (0, -1):
+        with pytest.raises(InvalidInput):
+            library.read("a.md", max_chars=refused)
+    assert library.bytes_served == 0
+
+
+def test_an_unbounded_read_charges_only_the_text_it_returns(tmp_path: Path) -> None:
+    """No `max_chars`, and the charge is still the delivered text rather than the bytes read.
+
+    A CRLF document loses one byte per line to newline normalisation. Charging for the bytes on
+    disk would spend the run cap on carriage returns that were never handed to anyone.
+    """
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "crlf.md").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+    library = _library(root)
+    served = library.read("crlf.md")
+    assert served.text == "one\ntwo\nthree\n"
+    assert served.allowance_trimmed is False
+    assert library.bytes_served == len("one\ntwo\nthree\n")  # 14, not the 17 bytes on disk

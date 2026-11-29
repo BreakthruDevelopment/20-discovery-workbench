@@ -345,6 +345,34 @@ def test_a_subagent_reads_a_document_its_question_names(pack: Pack) -> None:
     assert "Rowan Hale" in served.content
 
 
+def test_a_trimmed_read_spends_the_run_cap_only_on_what_the_subagent_was_shown(
+    pack: Pack,
+) -> None:
+    """The tool passes its share into the read instead of trimming the result (#12).
+
+    The clerk transcript is far larger than a one-document share of a small budget, so the library
+    serves and charges for the share, not for the per-file prefix the tool would then have cut. The
+    assertion is on the library's own meter rather than on the tool's, because it was the shared
+    run cap -- the thing the other five specialists need -- that was being spent on text nobody
+    saw. `documents_served` was already correct before the fix and so cannot witness it.
+    """
+    library = SourceLibrary.for_engagement(pack.config, ACME)
+    budget = 4_000
+    reader = ReadDocumentTool(library, {CLERK: "transcripts/01-ap-clerk.md"}, char_budget=budget)
+
+    served = asyncio.run(reader.invoke({"doc_id": CLERK}, _ctx()))
+
+    assert served.is_error is False
+    assert reader.documents_served[CLERK] == budget
+    assert library.bytes_served == budget
+    # The trim is stated twice over, and the two statements say different things: the library's
+    # names the allowance, the tool's says where that number came from.
+    reason = reader.unread_reasons[CLERK]
+    assert "read allowance" in reason
+    assert "per-answer reading budget" in reason
+    assert "NOT COMPLETE" in served.content
+
+
 def test_the_reading_budget_is_shared_across_the_question_s_documents(pack: Pack) -> None:
     """A flat allowance let the first document take all of it, and the second was reported
     entirely unread -- a question answered from one of its two documents."""

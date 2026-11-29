@@ -150,7 +150,10 @@ class ReadDocumentTool(Tool[_ReadArgs]):
             return ToolResult.ok(f"NOT READ: {reason}")
 
         try:
-            served = self._library.read(path)
+            # The allowance goes **into** the read rather than trimming its result: the library
+            # charges its per-run byte cap for what it hands back, so text this tool would have
+            # cut would otherwise have been paid for and shown to nobody (#12).
+            served = self._library.read(path, max_chars=remaining)
         except WorkbenchError as exc:
             # A document that cannot be read is a stated gap, not a dead subagent: the other
             # documents of this question may still answer it.
@@ -159,12 +162,12 @@ class ReadDocumentTool(Tool[_ReadArgs]):
 
         text = served.text
         reasons = [served.unread_reason] if served.unread_reason else []
-        if len(text) > remaining:
-            text = text[:remaining]
+        if served.allowance_trimmed:
+            # The library has already said the text was cut to `remaining`; this says where that
+            # number came from, which only this tool knows.
             reasons.append(
-                f"trimmed to the first {remaining} characters by this document's share of the "
-                f"per-answer reading budget of {self._char_budget} characters across "
-                f"{len(self._paths)} document(s)"
+                f"that allowance is this document's share of the per-answer reading budget of "
+                f"{self._char_budget} characters across {len(self._paths)} document(s)"
             )
         self._chars_served += len(text)
         self._served[args.doc_id] = len(text)
