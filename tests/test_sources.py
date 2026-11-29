@@ -646,14 +646,21 @@ def test_a_multibyte_document_is_charged_in_bytes_not_characters(tmp_path: Path)
     """
     root = tmp_path / "pack"
     root.mkdir()
-    (root / "cjk.md").write_text("中" * 40_000, encoding="utf-8")
-    library = _library(root, file_cap=120_000, run_cap=400_000)
+    (root / "cjk.md").write_text("中" * 40_000, encoding="utf-8")  # 40,000 chars, 120,000 bytes
+    # A visible margin on the per-file cap, so the allowance is plainly what trims: at exactly
+    # 120,000 the test would be non-binding only by the strictness of one `>`.
+    library = _library(root, file_cap=200_000, run_cap=400_000)
 
     served = library.read("cjk.md", max_chars=20_000)
 
     assert len(served.text) == 20_000  # characters, as the caller asked
     assert library.bytes_served == 60_000  # bytes, as the cap counts
     assert library.run_bytes_remaining == 340_000
+    # And it is the allowance that trimmed, not a byte cap -- the neighbours assert this too.
+    assert served.allowance_trimmed is True
+    assert served.unread_reason == (
+        "trimmed to the first 20000 characters by the caller's read allowance"
+    )
 
 
 def test_the_allowance_counts_characters_the_caller_is_actually_handed(tmp_path: Path) -> None:
@@ -675,3 +682,7 @@ def test_the_allowance_counts_characters_the_caller_is_actually_handed(tmp_path:
     assert len(served.text) == 1_000  # exactly the allowance, not 1,000 less one CR per line
     assert "\r" not in served.text
     assert library.bytes_served == 1_000
+    assert served.allowance_trimmed is True
+    assert served.unread_reason == (
+        "trimmed to the first 1000 characters by the caller's read allowance"
+    )
