@@ -95,7 +95,7 @@ The whole deploy is one entry in [`apps.yaml`](https://github.com/BreakthruDevel
     title: Discovery Workbench
     clouds: [aws]
     image: ghcr.io/breakthrudevelopment/20-discovery-workbench
-    tag: sha-d5358ad
+    tag: sha-632125d
     domain: app20.breakthruventures.ai
     ai: demo
 ```
@@ -116,13 +116,13 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
 
 ```bash
-TAG=sha-d5358ad   # whatever apps.yaml pins for app20 at the time, not a fixed value
+TAG=sha-632125d   # whatever apps.yaml pins for app20 at the time, not a fixed value
 scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"
 ```
 
-**Until the deployed tag is this commit or later, that command fails** with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked. The live gate is red until the next deploy picks up a tag carrying the `build:` line.
+The pinned tag above is the first deploy carrying the `build:` line, so the command works against the current deployment. Against an older one it fails with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked.
 
-It checks three paths — `/healthz`, its `/api/health` alias (the path the deployer curls, and the one whose non-200 wedges the deployer for every AWS app) and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
+It checks three paths — `/healthz`, its `/api/health` alias (the path the deployer curls; a non-200 there stops this commit deploying and is retried three times at 25-minute gaps before the deployer gives up on it) and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
 
 - `/healthz` carries a `build:` line beside `version:`. The version is the same string on every commit, so it matches an arbitrarily old build; `build:` is `APP_VERSION`, which the stack sets to the deployed image tag. `--build` fails the smoke when the two differ, and says so when it is omitted rather than passing in silence.
 - `GET /` is compared byte for byte against this checkout's [`workbench/cli/exam_coverage.txt`](workbench/cli/exam_coverage.txt), line numbers included — a `grep` for the statement ids passes against a map whose lines have all moved.
@@ -148,4 +148,4 @@ See [`AGENTS.md`](AGENTS.md) for the repo rules.
 5. Under `maturity:`, find `exception handling: level unknown` with `claims: none`. No verified claim means no number.
 6. Under `trace:`, claim `id-0007` is `verified: false`: "the quote is not present verbatim in the document it names". The fabricated quote never reached the readout.
 7. Under `finalise:`, the first attempt is refused (`coverage_gaps_present`). The second, with `accept_gaps: true`, is recorded as `finalised_by: lead-parrott`.
-8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version, the build that answered (a `build:` line, from the first deploy that carries [#43](https://github.com/BreakthruDevelopment/20-discovery-workbench/pull/43); no such line before it) and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.
+8. Open [`https://app20.breakthruventures.ai/healthz`](https://app20.breakthruventures.ai/healthz) — the package version, the `build:` line naming the deployed image tag, and `replay: ok`, which is one recorded round-trip through app 17's loop — then [`/`](https://app20.breakthruventures.ai/) for the exam-coverage map, the same four statements as the table above.
