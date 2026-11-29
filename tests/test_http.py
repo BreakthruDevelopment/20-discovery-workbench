@@ -498,10 +498,12 @@ def test_a_malformed_port_variable_does_not_break_the_rest_of_the_cli(
 def test_the_platform_health_path_is_an_alias_of_healthz(server: tuple[str, int]) -> None:
     """`/api/health` is what the deploy gate curls for every app on this stack.
 
-    `deploy/aws.sh` exits 3 on any non-200 there when `DEPLOY_STRICT_HEALTH=1`, which the
-    deployer Lambda sets -- and that failure also stops `last_sha`/`last_hash` advancing in
-    `deployer.sh`, so a 404 on this path wedges the deployer for every AWS app, not only
-    this one. Hence an alias rather than a 404.
+    `deploy/aws.sh` curls it after applying, so a non-200 does not stop the deploy -- it is
+    re-checked for `HEALTH_WAIT_SECONDS` and only then makes the run exit 3 when
+    `DEPLOY_STRICT_HEALTH=1`, which the deployer Lambda sets, and that exit withholds
+    `last_sha`/`last_hash` in `deployer.sh`, so the same commit is re-attempted -- three
+    attempts in all, at least 25 minutes apart -- before being given up on. One unhealthy
+    app fails the whole run, which is every AWS app in it. Hence an alias rather than a 404.
     """
     host, port = server
     alias = urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=5)
