@@ -198,8 +198,9 @@ def _choose_states(
 ) -> list[int]:
     """Indexes of the states that fit in `room`: every one if they fit, else by kind.
 
-    Three groups, in the order `coverage_document` ranks its gaps -- `failed`, then a question
-    with no run at all, then `ok`. **Inside** a group every block that fits is taken, in
+    Three groups, exactly the three ranks `coverage_document` gives its gaps: `failed`, then
+    every other non-`ok` state (a question with no run at all, and anything the store should
+    not be able to write), then `ok`. **Inside** a group every block that fits is taken, in
     question order. **Between** groups, a block that did not fit stops the packing: a less
     important kind is never listed in room a more important one was refused.
 
@@ -221,14 +222,18 @@ def _choose_states(
     which is information lost for no promise kept. Question order is preserved either way by the
     caller's `sorted`, so the listing still reads against the gap list.
     """
+    # The middle group is "neither failed nor ok", not "is None": `schema.sql` has a CHECK and
+    # `record_subagent_run` refuses anything else, so a third state is unreachable -- but if one
+    # ever arrives it belongs with the no-run questions, where `coverage_document`'s own `else`
+    # branch puts it, rather than in the group that may be dropped first.
     ranked = (
         [index for index in range(len(questions)) if questions[index].state == "failed"],
-        [index for index in range(len(questions)) if questions[index].state is None],
         [
             index
             for index in range(len(questions))
-            if questions[index].state is not None and questions[index].state != "failed"
+            if questions[index].state not in ("failed", "ok")
         ],
+        [index for index in range(len(questions)) if questions[index].state == "ok"],
     )
     chosen: list[int] = []
     used = 0

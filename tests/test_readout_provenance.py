@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from agent_container.core.budget import Budget
 from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
+from agent_container.core.tool import ErrorCategory
 
 from tests.conftest import ACME_QUOTE, Fixture
 from tests.conftest_pack import (
@@ -167,3 +168,70 @@ def test_a_question_answered_with_no_verified_claim_is_a_named_gap(
     ]
     # `finalise` refuses only over a failed run, on purpose: this gap is named, not a refusal.
     assert fixture.store.failed_run_question_ids(analyst, ACME) == ()
+
+
+def test_a_document_that_cannot_be_read_at_all_admits_nothing(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """`_still_verbatim` answers a refusal with "no". Only the *changed*-document case was
+    tested (#44 review), so `except WorkbenchError: return True` left the suite green -- and
+    under it a claim whose document has been deleted is admitted and citable, which is the
+    provenance rule inverted: an unreadable document verifies nothing.
+    """
+    claim_id = _record_clerk_claim(fixture, analyst)
+    (question,) = fixture.store.questions(analyst, ACME)
+    # An `ok` run, so the question is answered and its gap can only come from the quote check.
+    fixture.store.record_subagent_run(
+        analyst, ACME, question_id=question.id, state="ok", turns=1, tokens=10
+    )
+    (fixture.config.sources_root / ACME / _CLERK).unlink()
+    evidence = collect_evidence(fixture.store, fixture.config, analyst, ACME)
+    assert claim_id not in {item.claim.id for item in evidence.admitted}
+    assert evidence.resolve(claim_id) is None
+    assert ACME_QUOTE not in evidence.message
+    # And the question it belonged to is a named gap rather than an answered one.
+    document = coverage_document(evidence.questions)
+    gaps = document["gaps"]
+    assert isinstance(gaps, list)
+    assert len(gaps) == 1
+    assert "no claim passed quote verification" in gaps[0]["reason"]
+
+
+def test_a_question_retried_successfully_is_answered_not_a_gap(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The latest run per question wins, which is what `_questions` builds its view from.
+
+    Untested before (#44 review): `latest[...] = ...` becoming `setdefault` left the suite
+    green, and under it a question that failed and was retried is reported as a failed gap --
+    while `store.failed_run_question_ids`, the second implementation of the same rule and the
+    one `wb finalise` reads, says it is answered. The readout and the finalise refusal would
+    then disagree about the same question.
+    """
+    claim_id = _record_clerk_claim(fixture, analyst)
+    (question,) = fixture.store.questions(analyst, ACME)
+    fixture.store.record_subagent_run(
+        analyst,
+        ACME,
+        question_id=question.id,
+        state="failed",
+        turns=1,
+        tokens=10,
+        error_category=ErrorCategory.TRANSIENT,
+        is_retryable=True,
+    )
+    fixture.store.record_subagent_run(
+        analyst, ACME, question_id=question.id, state="ok", turns=2, tokens=20
+    )
+
+    evidence = collect_evidence(fixture.store, fixture.config, analyst, ACME)
+    (view,) = evidence.questions
+    assert view.state == "ok"
+    assert view.verified_claims == 1
+    document = coverage_document(evidence.questions)
+    assert document["failed"] == 0
+    assert document["answered"] == 1
+    assert document["gaps"] == []
+    # The store's own SQL agrees, which is the rule `wb finalise` enforces.
+    assert fixture.store.failed_run_question_ids(analyst, ACME) == ()
+    assert claim_id in {item.claim.id for item in evidence.admitted}

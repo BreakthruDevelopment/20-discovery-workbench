@@ -125,15 +125,25 @@ def test_the_serialised_coverage_does_not_grow_with_the_question_count(
     `wb readout` dying at roughly 60 questions looked like before #41.
     """
     first_total = _discover_rounds(fixture, analyst, RUNS)
-    small = len(json.dumps(_locked_coverage(fixture, analyst)))
+    small_cov = _locked_coverage(fixture, analyst)
+    small = len(json.dumps(small_cov))
+    assert small_cov["questions_total"] == first_total
 
     third_total = first_total + _discover_rounds(fixture, analyst, RUNS * 2)
     assert third_total == 3 * first_total
-    large = len(json.dumps(_locked_coverage(fixture, analyst)))
+    large_cov = _locked_coverage(fixture, analyst)
+    large = len(json.dumps(large_cov))
+    # Every question came back: without this the test is blind to a `LIMIT` on `store.questions`
+    # at or above 36, which the first test in this file only catches below its own count.
+    assert large_cov["questions_total"] == third_total
+    assert large_cov["failed"] == third_total
 
     # Flat, not merely "under the ceiling": three times the questions, the same bytes.
     assert abs(large - small) < 64, (small, large)
     assert large < MAX_SECTION_CHARS
+    # And the same gaps: the cap keeps the first ranked 32, so the bytes staying flat is not a
+    # coincidence of two different sets of gaps happening to serialise to a similar length.
+    assert large_cov["gaps"] == small_cov["gaps"]
 
     # And the store still takes it, which is the call that raised before #41.
     fixture.store.save_readout(

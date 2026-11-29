@@ -264,6 +264,10 @@ def test_a_question_with_no_run_never_takes_room_a_failed_run_was_refused() -> N
         *(_question(seq, None) for seq in range(1, 9)),
         _question(20, "failed"),
         *(_question(seq, "failed", text=f"short {seq}") for seq in range(21, 31)),
+        # Short `ok` blocks, which would fit in the leftover if the kinds were not ranked: this
+        # is what makes the last assertion able to fail, and it pins the second boundary (a no-run
+        # question outranks an `ok` one) as well as the first.
+        *(_question(seq, "ok", text=f"fine {seq}") for seq in range(31, 41)),
     ]
     message, _shown, _omitted = build_message(questions, _admitted(2), cap=CAP)
     # Every failure is listed -- they are what the room is for.
@@ -271,37 +275,29 @@ def test_a_question_with_no_run_never_takes_room_a_failed_run_was_refused() -> N
     # And the no-run questions take only what is left.
     assert 0 < message.count("state=missing") < 8
     assert "state=ok" not in message
+    assert "fine 31" not in message
 
 
 def test_the_claims_truncation_note_has_room_reserved_and_is_never_cut() -> None:
     """`_NOTE_ROOM` on the claims side, the sibling of `_STATES_NOTE_ROOM` (#44 review).
 
-    At 0 the note is what the cap cuts: measured at the real cap with 40 claims of 300-character
-    text and quote, the message ended `[CLAIMS TRUNCATED: 28 further ver` -- a message that
-    truncated its claims and could not say so, which is the defect the states side already
-    pinned. This also exercises `build_message`'s final clamp, since that shape lands on the cap.
+    **Many small claims, not a few large ones.** The shape decides whether this test can fail
+    at all: with 40 claims of 300-character text and quote the message lands at 7,285 against
+    the 8,000 cap and the note is complete whether the reservation is 200 or 0, so the earlier
+    version of this test was pinned only by its own `assert _NOTE_ROOM >= 200` -- a constant
+    asserting itself. Two hundred small claims fill the cap instead: 7,863 with the reservation,
+    and with it at 0 the body reaches exactly 8,000 and `body[:limit]` cuts the note mid-word --
+    `[CLAIMS TRUNCATED: 79 further verified clai` -- a message that truncated its claims and
+    could not say so, which is the defect the states side already pinned.
     """
     assert _NOTE_ROOM >= 200
-    claims = tuple(
-        AdmittedClaim(
-            label=f"C{index}",
-            claim=Claim(
-                id=f"id-{index}",
-                engagement_id="acme",
-                question_id="q1",
-                text=f"claim {index} " + "x" * 300,
-                doc_id="doc",
-                quote="q" * 300,
-                verified=True,
-                confidence=0.9,
-            ),
-        )
-        for index in range(1, 41)
-    )
+    claims = _admitted(200)
     message, shown, omitted = build_message((_question(1),), claims, cap=CAP)
     assert len(message) <= CAP
+    # Deep enough into the cap that the note is the next thing that would be cut.
+    assert len(message) > CAP - _NOTE_ROOM
     assert omitted > 0
-    assert len(shown) == 40 - omitted
+    assert len(shown) == 200 - omitted
     # The whole sentence, not a prefix of it.
     assert f"[CLAIMS TRUNCATED: {omitted} further verified claim(s) are not listed here " in message
     assert "and must not be cited.]\n" in message
@@ -341,3 +337,41 @@ def test_no_claims_at_all_says_none() -> None:
     assert "CLAIMS TRUNCATED" not in message
     assert shown == frozenset()
     assert omitted == 0
+
+
+def test_a_state_the_store_cannot_write_is_ranked_with_the_unrun_questions() -> None:
+    """`schema.sql` has a CHECK and `record_subagent_run` refuses anything but `ok`/`failed`, so
+    this is unreachable through the store -- but `QuestionView.state` is `str | None`, and the
+    choice of group for a third value is a decision, not an accident. It belongs where
+    `coverage_document`'s own `else` branch puts it: with the no-run questions, above `ok`, so an
+    unexpected state is not the first thing dropped and is never silently left out of the kinds.
+    """
+    # Last in question order and behind more `ok` runs than the room holds, which is what makes
+    # this discriminating: grouped with the `ok` runs it is simply never reached.
+    questions = [
+        *(_question(seq, "ok") for seq in range(1, 20)),
+        _question(99, "interrupted"),
+    ]
+    message, _shown, _omitted = build_message(questions, _admitted(2), cap=CAP)
+    listed = message.count("- seq=")
+    assert listed < 20  # the room is genuinely too small for all of them
+    assert "state=interrupted" in message
+    # Listed ahead of the `ok` runs, so it cannot be crowded out by them.
+    assert message.count("state=ok") == listed - 1
+
+
+def test_a_failed_run_outranks_an_unrun_question_in_the_gap_list() -> None:
+    """The rank `_choose_states` now takes as normative: `failed` is 0 and a question with no
+    run is 1, so a full gap list keeps the failures. Only the zero-claim `ok` boundary was
+    pinned before (#44 review)."""
+    questions = [
+        *(_question(seq, None, claims=0) for seq in range(1, MAX_GAPS + 1)),
+        _question(99, "failed", claims=0),
+    ]
+    document = coverage_document(questions)
+    gaps = document["gaps"]
+    assert isinstance(gaps, list)
+    assert len(gaps) == MAX_GAPS
+    assert gaps[0]["question_id"] == "q99"
+    assert gaps[0]["reason"].startswith("subagent run failed")
+    assert document["gaps_omitted"] == 1
