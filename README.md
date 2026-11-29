@@ -113,11 +113,13 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 
 **What is deliberately not deployed.** The store is a SQLite file ([`store.py`](workbench/core/store.py)) and a Lambda's filesystem does not outlive an invoke, so the deployed surface is the two read-only endpoints and nothing else: no engagement is created, read or finalised over HTTP. The shared stack hands every app a Postgres `DATABASE_URL` and a `BETTER_AUTH_SECRET`; this app uses neither. The workbench itself is the `wb` command line, run against a local store.
 
-After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins:
+After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
 
 ```bash
-scripts/smoke.sh --url https://app20.breakthruventures.ai --build sha-d5358ad
+scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"   # $TAG = apps.yaml's `tag:`
 ```
+
+**Until the deployed tag is this commit or later, that command fails** with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked. The live gate is red until the next deploy picks up a tag carrying the `build:` line.
 
 It checks three paths — `/healthz`, its `/api/health` alias (the path the deployer curls, and the one whose non-200 wedges the deployer for every AWS app) and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
 

@@ -30,6 +30,11 @@ def _env() -> dict[str, str]:
     env = os.environ.copy()
     venv_bin = ROOT / ".venv" / "bin"
     env["PATH"] = str(venv_bin) + os.pathsep + env.get("PATH", "")
+    # Dropped, not inherited: `--url` falls back to `WB_EXPECT_BUILD` when `--build` is not
+    # given, so a value in the ambient environment would decide what these tests assert --
+    # the "not checked" test would see a check, and the two that pass no `--build` would
+    # compare against whatever the shell happened to export.
+    env.pop("WB_EXPECT_BUILD", None)
     return env
 
 
