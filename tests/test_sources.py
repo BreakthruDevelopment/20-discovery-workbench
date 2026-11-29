@@ -494,3 +494,46 @@ def test_the_factory_derives_the_root_and_the_label_together(fixture: Fixture) -
     library = Library.for_engagement(fixture.config, ACME)
     assert library.engagement_id == ACME
     assert library.root == fixture.config.engagement_sources_root(ACME).resolve()
+
+
+def test_verify_quote_has_no_caller_outside_the_two_rules() -> None:
+    """Pin `verify_quote`'s call sites, which are its real access control.
+
+    Its docstring says the bool return is not the defence: the defence is that no caller lets a
+    requester choose the document or ask about a quote of its own, and each of the three below
+    keeps that for a reason specific to it. A fourth caller is not necessarily wrong, but it is a
+    decision about an oracle and must not arrive as a side effect of some other change -- which is
+    what this test exists to prevent. #19 was filed because the docstring had drifted to naming one
+    caller when there were three; a count in prose is what drifts, so the count lives here.
+
+    Read as source rather than by patching the method: a monkeypatched counter would see only the
+    call sites some test happens to exercise, and the ones that matter are the ones nobody ran.
+
+    **What it does and does not catch**, measured by sabotage rather than assumed. It fails on a
+    fourth shipped caller and it fails on a *removed* one, which is the more valuable direction --
+    deleting `evidence.py`'s re-check, 20.5's central provenance rule, fails this test even though
+    the suite otherwise stays green. It does **not** see a call spelled so the text is not in the
+    file: `getattr(library, "verify" + "_quote")(...)` passes. That is a deliberate limit, not an
+    oversight -- defeating it needs an import graph, and anyone writing that line is not doing it
+    by accident, which is the only thing this test claims to stop. It also only reads `workbench/`;
+    the two other non-test modules in the tree (`scripts/coverage_map.py`,
+    `sources/acme-p2p/generate.py`) hold no store and no library, so a call from them could not
+    resolve a path under `assert_can` in the first place.
+    """
+    package = Path(__file__).resolve().parent.parent / "workbench"
+    callers = {
+        module.relative_to(package).as_posix()
+        for module in package.rglob("*.py")
+        # `.verify_quote(`: the definition in core/sources.py is `def verify_quote(`, and a mention
+        # inside a comment or docstring has no call parenthesis, so neither is counted.
+        if ".verify_quote(" in module.read_text(encoding="utf-8")
+    }
+    assert callers == {
+        # Writes the `verified` flag; the only caller that sees a model's proposed quote, bounded
+        # at MAX_FINDINGS per question and answered into the row rather than back to the model.
+        "core/store.py",
+        # Re-checks a stored quote before synthesis reads it (20.5's provenance rule).
+        "readout/evidence.py",
+        # `wb trace`, re-checking a stored quote for a human.
+        "cli/readout.py",
+    }

@@ -407,10 +407,24 @@ class SourceLibrary:
         It returns a bool and no text. That is **not** the same as leaking nothing: a caller that
         can ask many questions can walk a string out of a capped document one character at a time,
         and measured, 318 queries recovered 36 characters from beyond a 40-byte cap. The control
-        that matters is therefore not this return type but who may call it -- `store.record_claims`
-        is the only caller, it runs under `assert_can`, and it accepts a quote only against a
-        document the claim's own question named. A model never calls this directly, and it has no
-        tool that does.
+        that matters is therefore not this return type but **who may call it, and with which
+        quote**. Two rules hold at every call site, and are what a new caller has to keep:
+
+        * **The document is never the caller's choice.** `relative_path` is resolved through the
+          store first -- `store.record_claims`' own `source_document` lookup, or
+          `store.document_path(principal, ...)` -- so it is authorised under `assert_can` and
+          names a document the claim's own question named.
+        * **The quote is not a question a requester can ask repeatedly.** `store.record_claims`
+          does check quotes a model proposed, but at most `MAX_FINDINGS` of them, once, as part of
+          writing them, and it keeps the answer as the row's `verified` flag instead of returning
+          it. The re-check callers (`readout.evidence`, `cli.readout`) pass back a `quote` the
+          store itself recorded. Neither lets anyone probe with text of their own choosing.
+
+        A model never calls this directly, and it has no tool that does. A caller that broke
+        either rule -- a path a requester supplied, or an unbounded series of quotes it chose --
+        would make this the oracle the return type was never the defence against. The call sites
+        are pinned by `test_verify_quote_has_no_caller_outside_the_two_rules`, so adding one is a
+        decision rather than an accident.
 
         Verbatim, with exactly two concessions, both of which are encoding rather than wording:
         line endings are normalised to LF, and both sides are NFC-normalised so a decomposed
