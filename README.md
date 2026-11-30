@@ -95,7 +95,7 @@ The whole deploy is one entry in [`apps.yaml`](https://github.com/BreakthruDevel
     title: Discovery Workbench
     clouds: [aws]
     image: ghcr.io/breakthrudevelopment/20-discovery-workbench
-    tag: sha-632125d
+    tag: sha-84001d2
     domain: app20.breakthruventures.ai
     ai: demo
 ```
@@ -116,11 +116,11 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
 
 ```bash
-TAG=sha-632125d   # whatever apps.yaml pins for app20 at the time, not a fixed value
+TAG=sha-84001d2   # whatever apps.yaml pins for app20 at the time, not a fixed value
 scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"
 ```
 
-The pinned tag above is the first deploy carrying the `build:` line, so the command works once that deploy has rolled — the deployer applies `main` of `30-apps-infra` about every ten minutes. Against an older deployment it fails with `no build line: a revision older than #22` — correctly, because a build that cannot say which build it is cannot be checked.
+The pinned tag above carries the `build:` line — `sha-632125d` was the first that did — so the command works once that deploy has rolled; the deployer applies `main` of `30-apps-infra` about every ten minutes. Against a revision older than [#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22) it fails with `no build line: a revision older than #22`, and against any other build that is not the pinned one it fails on the mismatch — correctly in both cases, because a build that cannot say which build it is cannot be checked, and one that says it is a different build is not the build being checked.
 
 It checks three paths — `/healthz`, its `/api/health` alias and `/` — and it is written so that **the old revision still answering is a failure** ([#22](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/22)):
 
