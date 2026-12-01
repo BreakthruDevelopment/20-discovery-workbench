@@ -382,10 +382,10 @@ def test_the_closed_specialist_set_has_one_spelling_the_others_agree_with() -> N
     The set is written three times: `SPECIALISTS` (`workbench/core/store.py`), which
     `record_questions` enforces; the `Specialist` enum, which a plan validates against; and
     the literal list in `PLAN_SYSTEM`, which is what tells the model what it may choose.
-    Adding a member to one and not the others left the suite green -- adding
-    `Specialist.FINANCE` left 461 passing (issue #63) -- and the failure it buys is the worst
-    ordering available: the plan validates, the subagent does its work, and `store.py`
-    refuses the record at the end.
+    Adding a member to one and not the others left the whole suite green -- `issue #63`
+    recorded `Specialist.FINANCE` leaving 461 tests passing, which was the count that day --
+    and the failure it buys is the worst ordering available: the plan validates, the
+    subagent does its work, and `store.py` refuses the record at the end.
 
     **Which one is authoritative is a decision, so it is stated here rather than implied.**
     `SPECIALISTS` is, for two reasons: it is the layer that refuses the row, and
@@ -400,8 +400,16 @@ def test_the_closed_specialist_set_has_one_spelling_the_others_agree_with() -> N
     # The prompt's own list, parsed out of the braces it names them in. It is written
     # separately from the enum, so the enum agreeing with the frozenset says nothing about
     # it -- and it is the spelling that decides what the model believes it may choose.
-    (listed,) = re.findall(r"a `specialist` from exactly \{([^}]*)\}", PLAN_SYSTEM)
-    assert {name.strip() for name in listed.split(",")} == SPECIALISTS
+    braced = re.findall(r"a `specialist` from exactly \{([^}]*)\}", PLAN_SYSTEM)
+    # Counted before it is unpacked, so a reworded or reflowed prompt names its own cause.
+    # Unpacking straight into `(listed,)` fails correctly but says "not enough values to
+    # unpack", which sends the reader to this test rather than to the prompt they just
+    # changed.
+    assert len(braced) == 1, (
+        "PLAN_SYSTEM no longer names the specialist set once, in braces, after "
+        "'a `specialist` from exactly' -- update this pattern with the prompt"
+    )
+    assert {name.strip() for name in braced[0].split(",")} == SPECIALISTS
 
 
 def test_the_schema_refuses_a_specialist_outside_the_closed_set() -> None:
@@ -1301,12 +1309,7 @@ def test_a_planner_that_submits_nothing_is_asked_exactly_twice(
 
 
 def test_every_prompt_that_receives_untrusted_text_carries_the_data_rule() -> None:
-    from workbench.coordinator.prompts import (
-        DATA_NOT_INSTRUCTIONS,
-        PLAN_SYSTEM,
-        answer_system,
-    )
-    from workbench.core.store import SPECIALISTS
+    from workbench.coordinator.prompts import DATA_NOT_INSTRUCTIONS, answer_system
 
     # The rule must SAY something: `assert "" in prompt` is vacuously true, so an emptied
     # constant would otherwise satisfy every assertion below (found reviewing this PR).
