@@ -15,6 +15,9 @@ from workbench.core.store import NewClaim, NewQuestion, Store
 
 CLERK = "interviews/ap-clerk.md"
 
+#: The clerk file's second sentence, so a question can carry two distinct verified claims.
+CLERK_SECOND = "There is no exception queue, so a mismatch sits in a shared mailbox."
+
 
 def _index_refs(
     fixture: Fixture, principal: Principal, engagement_id: str
@@ -706,13 +709,21 @@ def _in_both_engagements(
     fixture.store.record_claims(
         analyst,
         ACME,
-        [NewClaim(ours.id, "Matching is manual.", acme[CLERK], ACME_QUOTE, 0.9)],
+        [
+            NewClaim(ours.id, "Matching is manual.", acme[CLERK], ACME_QUOTE, 0.9),
+            NewClaim(ours.id, "Mismatches sit in a mailbox.", acme[CLERK], CLERK_SECOND, 0.6),
+        ],
         fixture.acme_library,
     )
     fixture.store.record_claims(
         other_analyst,
         NORTHWIND,
-        [NewClaim(theirs.id, "Remittance is retyped.", northwind[AR_NOTES], NORTHWIND_QUOTE, 0.9)],
+        [
+            NewClaim(
+                theirs.id, "Remittance is retyped.", northwind[AR_NOTES], NORTHWIND_QUOTE, 0.9
+            ),
+            NewClaim(theirs.id, "It arrives as a PDF.", northwind[AR_NOTES], NORTHWIND_QUOTE, 0.5),
+        ],
         fixture.northwind_library,
     )
     return ours.id, theirs.id
@@ -729,12 +740,20 @@ def test_claims_returns_only_the_named_engagements_rows(
         acme = fixture.store.claims(analyst, ACME, verified_only=verified_only)
         assert {claim.engagement_id for claim in acme} == {ACME}
         assert {claim.question_id for claim in acme} == {ours}
-        assert [claim.text for claim in acme] == ["Matching is manual."]
+        # In plan order, which is what `ORDER BY rowid` promises. Two claims per engagement
+        # make a reversed or dropped ORDER BY observable; with one each it is invisible.
+        assert [claim.text for claim in acme] == [
+            "Matching is manual.",
+            "Mismatches sit in a mailbox.",
+        ]
 
         northwind = fixture.store.claims(other_analyst, NORTHWIND, verified_only=verified_only)
         assert {claim.engagement_id for claim in northwind} == {NORTHWIND}
         assert {claim.question_id for claim in northwind} == {theirs}
-        assert [claim.text for claim in northwind] == ["Remittance is retyped."]
+        assert [claim.text for claim in northwind] == [
+            "Remittance is retyped.",
+            "It arrives as a PDF.",
+        ]
 
 
 def test_questions_returns_only_the_named_engagements_rows(

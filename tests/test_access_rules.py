@@ -287,3 +287,31 @@ def test_each_sponsor_reads_its_own_engagements_readout(fixture: Fixture) -> Non
     assert ours.engagement_id == ACME
     assert ours.id == "readout-acme-p2p"
     assert ours.finalised_by == "lead-parrott"
+
+
+def test_finalising_one_engagement_leaves_the_other_open(fixture: Fixture) -> None:
+    """`finalise`'s `UPDATE engagement SET state = ?` owner filter (issue #58).
+
+    The read side of this boundary is pinned by #57; this is the write side, and it was the
+    more dangerous of the two. Neutering `WHERE id = ?` left all 452 tests green, and
+    `assert_can` gates a sponsor's `READ_READOUT` on `EngagementState` -- so Northwind's
+    sponsor would reach a readout its own lead never finalised, while Northwind's lead found
+    the engagement closed with no `finalisation` row behind it.
+
+    The sibling `UPDATE readout ... WHERE engagement_id = ?` in the same transaction is already
+    covered by `test_each_sponsor_reads_its_own_engagements_readout`.
+    """
+    acme_lead = fixture.store.load_principal("lead-parrott", Role.LEAD)
+    northwind_lead = fixture.store.load_principal("lead-okafor", Role.LEAD)
+    northwind_sponsor = fixture.store.load_principal("sponsor-northwind", Role.SPONSOR)
+
+    fixture.store.finalise(acme_lead, ACME)
+
+    assert fixture.store.engagement(acme_lead, ACME).state is EngagementState.FINAL
+    assert fixture.store.engagement(northwind_lead, NORTHWIND).state is EngagementState.OPEN
+    # End to end: the state is what gates the sponsor, so an unfinalised engagement still
+    # refuses its own sponsor the draft.
+    with pytest.raises(AccessDenied):
+        fixture.store.readout(northwind_sponsor, NORTHWIND)
+    # And Northwind's lead may still finalise it -- it was never closed behind their back.
+    assert fixture.store.finalise(northwind_lead, NORTHWIND).state == "final"
