@@ -18,7 +18,7 @@ from workbench.core.errors import (
     SourceRefused,
     SourceUnreadable,
 )
-from workbench.core.sources import MIN_QUOTE_CHARS, SourceLibrary
+from workbench.core.sources import ALLOWED_SUFFIXES, MIN_QUOTE_CHARS, SourceLibrary
 
 CLERK = "interviews/ap-clerk.md"
 
@@ -94,6 +94,26 @@ def test_a_manifest_with_a_served_extension_is_still_refused(tmp_path: Path) -> 
 def test_the_generator_script_is_refused(fixture: Fixture) -> None:
     with pytest.raises(SourceRefused):
         fixture.acme_library.read("generate.py")
+
+
+def test_an_answer_key_under_another_name_is_refused(tmp_path: Path) -> None:
+    """The allowlist, tested through a name `REFUSED_STEMS` does not cover.
+
+    `manifest.json` is refused twice over -- by its stem and by its extension -- so neither
+    of the manifest tests above can say which rule did it, and `.json` could be added to
+    `ALLOWED_SUFFIXES` with the whole suite still green (issue #56). The exposure is a
+    future pack carrying `facts.json` or `answers.json` beside the evidence: the answer key
+    under a name the stem rule has never heard of.
+    """
+    assert ".json" not in ALLOWED_SUFFIXES, "JSON is the pack's answer-key format"
+    root = tmp_path / "pack"
+    root.mkdir()
+    (root / "facts.json").write_text('{"planted": ["manual matching"]}\n', encoding="utf-8")
+    (root / "evidence.md").write_text("# evidence\n\nSomething said once.\n", encoding="utf-8")
+    library = _library(root)
+    assert [ref.path for ref in library.list_documents()] == ["evidence.md"]
+    with pytest.raises(SourceRefused):
+        library.read("facts.json")
 
 
 # ---- the root -----------------------------------------------------------------------------

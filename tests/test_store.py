@@ -15,7 +15,7 @@ from workbench.core.errors import (
     NotFound,
 )
 from workbench.core.principals import Principal, Role
-from workbench.core.sources import SourceRef
+from workbench.core.sources import MIN_QUOTE_CHARS, SourceRef
 from workbench.core.store import NewClaim, NewQuestion, Store
 
 CLERK = "interviews/ap-clerk.md"
@@ -298,6 +298,59 @@ def test_a_fabricated_quote_is_recorded_unverified_and_excluded(
 def test_a_claim_cannot_assert_its_own_verification(fixture: Fixture, analyst: Principal) -> None:
     """`NewClaim` carries no `verified` field at all: the store computes it from the document."""
     assert "verified" not in NewClaim.__dataclass_fields__
+
+
+def test_a_quote_the_library_refuses_to_check_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """`_quote_checks_out` folds `verify_quote`'s refusals into `False`, and that is the point.
+
+    Every other unverified-claim test here uses a quote that is long enough and genuinely
+    absent, so `verify_quote` **returns** `False` and the `except WorkbenchError` branch is
+    never entered: mutating that branch to `return True` survived the whole suite (issue #56).
+    A refusal is not a verification. The stored flag is this app's provenance evidence --
+    `wb trace` prints it, `wb demo` counts it, and zero-claim gap detection reads it -- so a
+    refusal recorded as `verified: true` is a corrupted record, not a cosmetic one.
+
+    Two of `verify_quote`'s refusals are reachable from here. A quote above
+    `MAX_QUOTE_CHARS` is not: `MAX_TEXT_CHARS` equals it, so `_text` refuses the claim
+    outright before the library is asked.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    # Under MIN_QUOTE_CHARS: the floor that stops a model provenancing anything by quoting
+    # a stopword. `InvalidInput`, not `False`.
+    (short,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], "by hand", 0.9)],
+        fixture.acme_library,
+    )
+    assert len(short.quote) < MIN_QUOTE_CHARS
+    assert short.verified is False
+    assert fixture.store.claims(analyst, ACME, verified_only=True) == ()
+
+
+def test_a_claim_whose_document_has_gone_from_disk_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The second route into the same branch: the index holds the row, the file does not.
+
+    The quote here is verbatim in the committed text, so this claim would be `verified: true`
+    if the file were still readable -- which is what makes it the counter-example rather than
+    a restatement of the fabricated-quote test.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    (fixture.config.engagement_sources_root(ACME) / CLERK).unlink()
+    (claim,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], ACME_QUOTE, 0.9)],
+        fixture.acme_library,
+    )
+    assert claim.verified is False
+    assert fixture.store.claim(analyst, claim.id).verified is False
 
 
 def test_a_claim_naming_another_engagements_document_is_refused(

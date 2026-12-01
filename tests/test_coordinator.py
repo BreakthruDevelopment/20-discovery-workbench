@@ -42,7 +42,7 @@ from workbench.coordinator.schemas import (
     Specialist,
 )
 from workbench.coordinator.tools import ReadDocumentTool, SubmitAnswerTool, SubmitPlanTool
-from workbench.core.errors import InvalidInput
+from workbench.core.errors import InvalidInput, NotFound
 from workbench.core.principals import Principal
 from workbench.core.sources import SourceLibrary
 from workbench.core.store import Store
@@ -155,6 +155,70 @@ def test_a_dropped_question_leaves_the_survivor_answered(
     assert len(result.dropped) == 1
     assert [o.state for o in result.outcomes] == ["ok"]
     assert result.outcomes[0].findings_recorded == 1
+
+
+def test_a_document_that_left_the_index_fails_its_whole_question(
+    pack: Pack, pack_analyst: Principal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A question runs on every document it named, or it does not run.
+
+    `_answer_all` resolves each `doc_id` through `store.document_path` before any subagent
+    starts, and `NotFound` there means the row left `source_document` between the plan and
+    now. Replacing the whole `missing = ...; break` with `continue` survived the whole suite
+    (issue #56) and left the question **answered** off whichever documents were still there,
+    which is the readout claiming coverage it does not have -- the opposite of this app's
+    promise. The plan screen does not cover this path; it runs earlier, against an index
+    that still held the row, which is why
+    `test_a_dropped_question_leaves_the_survivor_answered` passes either way.
+
+    Checked while writing this: it is the **assignment** that carries the rule, not the
+    `break`. Swapping only the `break` for a `continue` changes nothing observable, because
+    `missing` is already set by then -- the loop just resolves the remaining ids and throws
+    them away. So this test fails on the mutation the issue named and is correctly silent on
+    the one that is a no-op.
+
+    The row is removed by making the re-check miss, because that is the race as it would
+    actually happen: between two transactions, with the plan already written.
+    """
+    source = recording_source(
+        plan_payload={
+            "questions": [
+                {
+                    "text": "how is matching done?",
+                    "specialist": "process",
+                    "doc_ids": [CLERK, POLICY],
+                    "rationale": "because",
+                },
+            ],
+            "strategy_note": "a note",
+        },
+        specialists={
+            "1": answering_specialist(
+                [CLERK],
+                answer([finding(claim="matching is manual", doc_id=CLERK, quote=MATCHING)]),
+            ),
+        },
+    )
+    resolve = pack.store.document_path
+
+    def vanished(principal: Principal, engagement_id: str, doc_id: str) -> str:
+        if doc_id == POLICY:
+            raise NotFound("no such document in this engagement")
+        return resolve(principal, engagement_id, doc_id)
+
+    monkeypatch.setattr(pack.store, "document_path", vanished)
+    result = asyncio.run(pack.coordinator(source).discover(pack_analyst, ACME, budget=_budget()))
+
+    assert [o.state for o in result.outcomes] == ["failed"]
+    assert result.outcomes[0].error_category is not None
+    assert result.outcomes[0].is_retryable is False
+    # Nothing was answered off the surviving document: a partial answer recorded `ok` is the
+    # failure this test exists for.
+    assert result.claims == ()
+    assert result.outcomes[0].findings_recorded == 0
+    # And it is a named gap, so `wb readout` reports it and `wb finalise` refuses.
+    (question,) = result.questions
+    assert pack.store.failed_run_question_ids(pack_analyst, ACME) == (question.id,)
 
 
 def test_every_question_and_run_is_recorded(pack: Pack, pack_analyst: Principal) -> None:

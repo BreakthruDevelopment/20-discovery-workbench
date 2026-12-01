@@ -113,21 +113,32 @@ def _run_smoke(host: str, port: int, *extra: str) -> subprocess.CompletedProcess
 
 
 class _Stub(BaseHTTPRequestHandler):
-    """A server that answers with whatever two bodies a test sets on it.
+    """A server that answers with whatever bodies a test sets on it.
 
     This is how a stale revision is reproduced: the real handler always serves the
     committed map and the running package's version, so nothing in-process can act like an
     older deploy still answering.
+
+    `alias` is `/api/health`, and it defaults to `health` because the real server serves
+    the two identically. It is settable because that identity is the one thing no other
+    stub here can disagree about: while both paths came off one field, the script's
+    comparison of them could be deleted and every test still passed (issue #56).
     """
 
     health = ""
+    alias: str | None = None
     coverage = ""
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
-        body = (
-            type(self).health if self.path in ("/healthz", "/api/health") else type(self).coverage
-        ).encode("utf-8")
+        cls = type(self)
+        if self.path == "/api/health":
+            chosen = cls.health if cls.alias is None else cls.alias
+        elif self.path == "/healthz":
+            chosen = cls.health
+        else:
+            chosen = cls.coverage
+        body = chosen.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -140,8 +151,8 @@ class _Stub(BaseHTTPRequestHandler):
         del format, args
 
 
-def _stub(health: str, coverage: str) -> Iterator[tuple[str, int]]:
-    handler = type("_OneStub", (_Stub,), {"health": health, "coverage": coverage})
+def _stub(health: str, coverage: str, *, alias: str | None = None) -> Iterator[tuple[str, int]]:
+    handler = type("_OneStub", (_Stub,), {"health": health, "alias": alias, "coverage": coverage})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -229,6 +240,34 @@ def test_smoke_url_says_so_when_the_build_is_not_checked() -> None:
         assert result.returncode == 0, _tail(result.stdout) + "\n" + _tail(result.stderr)
         assert "sha-d5358ad answered" in result.stderr
         assert "pass --build" in result.stderr
+
+
+def test_smoke_url_rejects_a_server_whose_health_alias_answers_differently() -> None:
+    """`/api/health` is the path `deploy/aws.sh` curls, and it must be the same answer.
+
+    The branch comparing the two bodies could be deleted with the whole suite green
+    (issue #56): every stub served one body for both paths, and so does the real server, so
+    no test ever gave them different content. The exposure is the live post-deploy gate --
+    a `/healthz` that is fine while the alias the deployer checks is not, which costs the
+    AWS run three attempts at least 25 minutes apart and fails every app in it.
+    """
+    stale_alias = _GOOD_HEALTH.replace("replay: ok", "replay: error")
+    assert stale_alias != _GOOD_HEALTH
+    for host, port in _stub(
+        _GOOD_HEALTH, map_path().read_text(encoding="utf-8"), alias=stale_alias
+    ):
+        result = _run_smoke(host, port, "--build", "sha-d5358ad")
+        assert result.returncode != 0
+        assert "answered a different body" in result.stderr
+
+
+def test_smoke_url_accepts_the_alias_the_real_server_serves() -> None:
+    """The counter-example, so the check above is not satisfied by refusing everything."""
+    for host, port in _stub(
+        _GOOD_HEALTH, map_path().read_text(encoding="utf-8"), alias=_GOOD_HEALTH
+    ):
+        result = _run_smoke(host, port, "--build", "sha-d5358ad")
+        assert result.returncode == 0, _tail(result.stdout) + "\n" + _tail(result.stderr)
 
 
 def test_smoke_url_rejects_an_unparseable_argument_list() -> None:
