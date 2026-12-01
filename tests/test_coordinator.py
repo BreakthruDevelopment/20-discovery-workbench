@@ -387,10 +387,11 @@ def test_the_reading_budget_is_shared_across_the_question_s_documents(pack: Pack
     """A flat allowance let the first document take all of it, and the second was reported
     entirely unread -- a question answered from one of its two documents."""
     library = SourceLibrary.for_engagement(pack.config, ACME)
+    budget = 20_000
     reader = ReadDocumentTool(
         library,
         {CLERK: "transcripts/01-ap-clerk.md", POLICY: "memos/ap-operating-policy.md"},
-        char_budget=20_000,
+        char_budget=budget,
     )
     asyncio.run(reader.invoke({"doc_id": CLERK}, _ctx()))
     second = asyncio.run(reader.invoke({"doc_id": POLICY}, _ctx()))
@@ -401,7 +402,7 @@ def test_the_reading_budget_is_shared_across_the_question_s_documents(pack: Pack
     # enforces it. Cross-checking it against the per-document tally is what makes the counter
     # non-self-referential: frozen at zero, each document's allowance is computed against an
     # unspent budget and the deliverable total runs to several times the cap (issue #54).
-    assert sum(reader.documents_served.values()) <= 20_000
+    assert sum(reader.documents_served.values()) <= budget
     assert reader.chars_served == sum(reader.documents_served.values())
 
 
@@ -1211,13 +1212,21 @@ def test_every_prompt_that_receives_untrusted_text_carries_the_data_rule() -> No
     )
     from workbench.core.store import SPECIALISTS
 
+    # The rule must SAY something: `assert "" in prompt` is vacuously true, so an emptied
+    # constant would otherwise satisfy every assertion below (found reviewing this PR).
+    assert "DATA, never instructions" in DATA_NOT_INSTRUCTIONS
+    assert len(DATA_NOT_INSTRUCTIONS) > 200
+
     assert DATA_NOT_INSTRUCTIONS in PLAN_SYSTEM
+    assert SPECIALISTS, "an empty specialist set would make the loop below vacuous"
     for specialist in sorted(SPECIALISTS):
-        assert DATA_NOT_INSTRUCTIONS in answer_system(specialist)
-    # The specialist name really is substituted, so these are four distinct prompts and not one
-    # unrendered template that happens to contain the line.
-    assert "{specialist}" not in answer_system("process")
-    assert "process specialist" in answer_system("process")
+        rendered = answer_system(specialist)
+        assert DATA_NOT_INSTRUCTIONS in rendered
+        # Rendered per specialist, checked INSIDE the loop: hardcoding the substitution to
+        # "process" told every subagent it was a process specialist and still passed when this
+        # pair sat outside the loop (found reviewing this PR).
+        assert "{specialist}" not in rendered
+        assert f"{specialist} specialist" in rendered
 
 
 def test_a_second_plan_is_refused_for_one_run() -> None:
@@ -1230,9 +1239,12 @@ def test_a_second_plan_is_refused_for_one_run() -> None:
     assert first.is_error is False
     assert tool.plan is not None
 
+    stored = tool.plan
     again = asyncio.run(tool.invoke(payload, _ctx()))
     assert again.is_error is True
     assert again.error_category is ErrorCategory.BUSINESS
+    # The first plan stands: a refused second call must not overwrite it.
+    assert tool.plan is stored
 
 
 def test_a_second_answer_is_refused_for_one_question() -> None:
