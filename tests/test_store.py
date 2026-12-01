@@ -13,9 +13,10 @@ from workbench.core.errors import (
     CoverageGapsPresent,
     InvalidInput,
     NotFound,
+    SourceUnreadable,
 )
 from workbench.core.principals import Principal, Role
-from workbench.core.sources import SourceRef
+from workbench.core.sources import MIN_QUOTE_CHARS, SourceRef
 from workbench.core.store import NewClaim, NewQuestion, Store
 
 CLERK = "interviews/ap-clerk.md"
@@ -298,6 +299,91 @@ def test_a_fabricated_quote_is_recorded_unverified_and_excluded(
 def test_a_claim_cannot_assert_its_own_verification(fixture: Fixture, analyst: Principal) -> None:
     """`NewClaim` carries no `verified` field at all: the store computes it from the document."""
     assert "verified" not in NewClaim.__dataclass_fields__
+
+
+def test_a_quote_the_library_refuses_to_check_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """`_quote_checks_out` folds `verify_quote`'s refusals into `False`, and that is the point.
+
+    Every other unverified-claim test here uses a quote that is long enough and genuinely
+    absent, so `verify_quote` **returns** `False` and the `except WorkbenchError` branch is
+    never entered: mutating that branch to `return True` survived the whole suite (issue #56).
+    A refusal is not a verification. The stored flag is this app's provenance evidence --
+    `wb trace` prints it, `wb demo` counts it, and zero-claim gap detection reads it -- so a
+    refusal recorded as `verified: true` is a corrupted record, not a cosmetic one.
+
+    Three of `verify_quote`'s four refusals are reachable from a caller -- a quote under
+    the floor, a document gone from disk, and a document that is no longer decodable -- and
+    there is a test for each. The fourth is **not** reachable: a quote above
+    `MAX_QUOTE_CHARS` meets `MAX_TEXT_CHARS`, which equals it, so `_text` refuses the claim
+    outright before the library is asked.
+
+    Both exception classes the branch folds are covered: this one raises `InvalidInput`, and
+    the two file-level tests below raise `SourceUnreadable` -- including the missing file,
+    because `_read_bytes` maps every `OSError` to it.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    # Under MIN_QUOTE_CHARS: the floor that stops a model provenancing anything by quoting
+    # a stopword. `InvalidInput`, not `False`.
+    (short,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], "by hand", 0.9)],
+        fixture.acme_library,
+    )
+    assert len(short.quote) < MIN_QUOTE_CHARS
+    assert short.verified is False
+    assert fixture.store.claims(analyst, ACME, verified_only=True) == ()
+
+
+def test_a_claim_whose_document_has_gone_from_disk_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The second route into the same branch: the index holds the row, the file does not.
+
+    The quote here is verbatim in the fixture text, so this claim would be `verified: true`
+    if the file were still readable -- which is what makes it the counter-example rather than
+    a restatement of the fabricated-quote test.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    (fixture.config.engagement_sources_root(ACME) / CLERK).unlink()
+    (claim,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], ACME_QUOTE, 0.9)],
+        fixture.acme_library,
+    )
+    assert claim.verified is False
+    assert fixture.store.claim(analyst, claim.id).verified is False
+
+
+def test_a_claim_whose_document_no_longer_decodes_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The third reachable route: the file is there and readable, and is not UTF-8.
+
+    The realistic one, because a pack regenerated with the wrong encoding leaves every row
+    in place. Overwriting the file also removes the quote from it, so `verified is False`
+    would hold even if `verify_quote` merely returned `False` -- the refusal is therefore
+    asserted directly on the library as well, so this test is pinned to the branch it is
+    about rather than to the absence of the text.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    (fixture.config.engagement_sources_root(ACME) / CLERK).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(SourceUnreadable):
+        fixture.acme_library.verify_quote(CLERK, ACME_QUOTE)
+    (claim,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], ACME_QUOTE, 0.9)],
+        fixture.acme_library,
+    )
+    assert claim.verified is False
+    assert fixture.store.claim(analyst, claim.id).verified is False
 
 
 def test_a_claim_naming_another_engagements_document_is_refused(

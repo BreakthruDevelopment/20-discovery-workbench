@@ -18,7 +18,7 @@ from workbench.core.errors import (
     SourceRefused,
     SourceUnreadable,
 )
-from workbench.core.sources import MIN_QUOTE_CHARS, SourceLibrary
+from workbench.core.sources import ALLOWED_SUFFIXES, MIN_QUOTE_CHARS, SourceLibrary
 
 CLERK = "interviews/ap-clerk.md"
 
@@ -94,6 +94,33 @@ def test_a_manifest_with_a_served_extension_is_still_refused(tmp_path: Path) -> 
 def test_the_generator_script_is_refused(fixture: Fixture) -> None:
     with pytest.raises(SourceRefused):
         fixture.acme_library.read("generate.py")
+
+
+def test_an_answer_key_under_another_name_is_refused(tmp_path: Path) -> None:
+    """The allowlist, tested through a name `REFUSED_STEMS` does not cover.
+
+    `manifest.json` is refused twice over -- by its stem and by its extension -- so neither
+    of the manifest tests above can say which rule did it, and `.json` could be added to
+    `ALLOWED_SUFFIXES` with the whole suite still green (issue #56). The exposure is a
+    future pack carrying `facts.json` or `answers.json` beside the evidence: the answer key
+    under a name the stem rule has never heard of.
+    """
+    # The whole set, not just `.json`: a positive allowlist is only as good as its
+    # narrowness, and naming one suffix left `.yml` a survivor. Widening it should be a
+    # decision somebody makes here, in this test, and not a line in a constant.
+    assert frozenset({".md", ".txt", ".csv"}) == ALLOWED_SUFFIXES
+    root = tmp_path / "pack"
+    root.mkdir()
+    # Two structured formats, so the behavioural half of this test is not specific to the one
+    # the constant check above already names.
+    (root / "facts.json").write_text('{"planted": ["manual matching"]}\n', encoding="utf-8")
+    (root / "facts.yaml").write_text("planted:\n  - manual matching\n", encoding="utf-8")
+    (root / "evidence.md").write_text("# evidence\n\nSomething said once.\n", encoding="utf-8")
+    library = _library(root)
+    assert [ref.path for ref in library.list_documents()] == ["evidence.md"]
+    for key in ("facts.json", "facts.yaml"):
+        with pytest.raises(SourceRefused):
+            library.read(key)
 
 
 # ---- the root -----------------------------------------------------------------------------
