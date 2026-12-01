@@ -15,7 +15,7 @@ from agent_container.core.budget import Budget
 from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
 from agent_container.core.messages import ModelRequest, ModelResponse
 from agent_container.core.provider import ModelProvider
-from agent_container.core.tool import ToolContext
+from agent_container.core.tool import ErrorCategory, ToolContext
 
 from tests.conftest_pack import (
     ACME,
@@ -33,8 +33,15 @@ from workbench.coordinator.coordinator import (
     PlanRefused,
 )
 from workbench.coordinator.providers import ReplaySource
-from workbench.coordinator.schemas import MAX_QUESTIONS, Answer, Plan, PlannedQuestion, Specialist
-from workbench.coordinator.tools import ReadDocumentTool
+from workbench.coordinator.schemas import (
+    MAX_FINDINGS,
+    MAX_QUESTIONS,
+    Answer,
+    Plan,
+    PlannedQuestion,
+    Specialist,
+)
+from workbench.coordinator.tools import ReadDocumentTool, SubmitAnswerTool, SubmitPlanTool
 from workbench.core.errors import InvalidInput
 from workbench.core.principals import Principal
 from workbench.core.sources import SourceLibrary
@@ -294,6 +301,9 @@ def test_the_schema_refuses_more_than_six_questions() -> None:
     """More than six is a rejected plan, in the schema, before any code sees it."""
     from pydantic import ValidationError
 
+    # Pinned to the literal: `range(MAX_QUESTIONS + 1)` alone proves "N+1 is rejected" for any
+    # N, so raising the constant to 600 kept this test green while the name still said six.
+    assert MAX_QUESTIONS == 6
     with pytest.raises(ValidationError):
         _plan(*[_question(CLERK, text=f"q{n}") for n in range(MAX_QUESTIONS + 1)])
 
@@ -387,6 +397,12 @@ def test_the_reading_budget_is_shared_across_the_question_s_documents(pack: Pack
     assert second.is_error is False
     assert POLICY not in reader.unread_reasons
     assert reader.documents_served[POLICY] > 0
+    # The budget is a ceiling on the TOTAL, not on each document, and `chars_served` is what
+    # enforces it. Cross-checking it against the per-document tally is what makes the counter
+    # non-self-referential: frozen at zero, each document's allowance is computed against an
+    # unspent budget and the deliverable total runs to several times the cap (issue #54).
+    assert sum(reader.documents_served.values()) <= 20_000
+    assert reader.chars_served == sum(reader.documents_served.values())
 
 
 def test_a_single_document_question_gets_the_whole_allowance(pack: Pack) -> None:
@@ -409,6 +425,8 @@ def test_re_reading_spends_no_budget(pack: Pack) -> None:
     reader = ReadDocumentTool(library, {POLICY: "memos/ap-operating-policy.md"}, char_budget=20_000)
     asyncio.run(reader.invoke({"doc_id": POLICY}, _ctx()))
     spent = reader.chars_served
+    # Without this, the test passes with the counter a no-op: `0 == 0` (issue #54).
+    assert spent == reader.documents_served[POLICY] > 0
     asyncio.run(reader.invoke({"doc_id": POLICY}, _ctx()))
     assert reader.chars_served == spent
 
@@ -1172,3 +1190,81 @@ def test_a_planner_that_submits_nothing_is_asked_exactly_twice(
     with pytest.raises(PlanRefused):
         asyncio.run(pack.coordinator(_Counting()).discover(pack_analyst, ACME, budget=_budget()))
     assert handouts == 2
+
+
+# ---- the AI-safety surface ----------------------------------------------------------------
+#
+# `prompts.py` says `DATA_NOT_INSTRUCTIONS` is "written once so a task cannot be added without
+# it". Nothing enforced that. The only assertion of its kind was on `SYNTHESIS_SYSTEM`, which
+# sees recorded, verified claims -- not the two prompts that see raw document text, which is the
+# untrusted input the rule exists for. Deleting it from both left the suite green (issue #54).
+#
+# The injection evals cannot witness this: they replay recorded transcripts, so model behaviour
+# is canned and removing the instruction cannot change their outcome.
+
+
+def test_every_prompt_that_receives_untrusted_text_carries_the_data_rule() -> None:
+    from workbench.coordinator.prompts import (
+        DATA_NOT_INSTRUCTIONS,
+        PLAN_SYSTEM,
+        answer_system,
+    )
+    from workbench.core.store import SPECIALISTS
+
+    assert DATA_NOT_INSTRUCTIONS in PLAN_SYSTEM
+    for specialist in sorted(SPECIALISTS):
+        assert DATA_NOT_INSTRUCTIONS in answer_system(specialist)
+    # The specialist name really is substituted, so these are four distinct prompts and not one
+    # unrendered template that happens to contain the line.
+    assert "{specialist}" not in answer_system("process")
+    assert "process specialist" in answer_system("process")
+
+
+def test_a_second_plan_is_refused_for_one_run() -> None:
+    """`SubmitPlanTool`'s submit-once guard. The recorded fixtures submit once, so the
+    second-call path was never exercised and `if False:` left the suite green (issue #54)."""
+    tool = SubmitPlanTool()
+    payload = _plan(_question(CLERK)).model_dump(mode="json")
+
+    first = asyncio.run(tool.invoke(payload, _ctx()))
+    assert first.is_error is False
+    assert tool.plan is not None
+
+    again = asyncio.run(tool.invoke(payload, _ctx()))
+    assert again.is_error is True
+    assert again.error_category is ErrorCategory.BUSINESS
+
+
+def test_a_second_answer_is_refused_for_one_question() -> None:
+    """`SubmitAnswerTool`'s submit-once guard.
+
+    Named in `verify_quote`'s docstring as one of the three controls that close the measured
+    quote oracle, and the only one of the three with no test.
+    """
+    tool = SubmitAnswerTool()
+    payload = answer([])
+
+    first = asyncio.run(tool.invoke(payload, _ctx()))
+    assert first.is_error is False
+    stored = tool.answer
+    assert stored is not None
+
+    again = asyncio.run(tool.invoke(payload, _ctx()))
+    assert again.is_error is True
+    assert again.error_category is ErrorCategory.BUSINESS
+    # The first answer stands: a refused second call must not overwrite it.
+    assert tool.answer is stored
+
+
+def test_the_findings_cap_is_pinned_to_its_literal() -> None:
+    """`MAX_FINDINGS` is the second of the three quote-oracle controls. It was referenced in the
+    tests only inside a comment, so raising it to 8,000 left the suite green (issue #54)."""
+    from pydantic import ValidationError
+
+    assert MAX_FINDINGS == 8
+    too_many = [
+        finding(claim=f"c{n}", doc_id=CLERK, quote="a quote that is long enough")
+        for n in range(MAX_FINDINGS + 1)
+    ]
+    with pytest.raises(ValidationError):
+        Answer.model_validate(answer(too_many))
