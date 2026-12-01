@@ -649,3 +649,142 @@ def test_the_schema_stamp_matches_the_constant(fixture: Fixture) -> None:
 
     stamped = fixture.store._connection.execute("PRAGMA user_version").fetchone()[0]
     assert int(stamped) == SCHEMA_VERSION
+
+
+# ---- the owner filter inside the list queries ----------------------------------------------
+#
+# `assert_can` gates which engagement a principal may *name*, and that is covered above and in
+# `test_access_rules.py`. These cover the other half: which rows come back once it is named.
+#
+# Every test below needs data in BOTH engagements, because that is what the suite lacked. With
+# rows in one engagement only, `WHERE engagement_id = ?` and a query with no filter at all return
+# the same tuple, so the assertion cannot tell them apart -- which is why neutering the filter in
+# `claims`, `questions`, `subagent_runs` and `readout` left all 447 tests green (issue #53).
+
+AR_NOTES = "ar-notes.md"
+
+
+def _in_both_engagements(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> tuple[str, str]:
+    """A question, a subagent run and a verified claim in each engagement.
+
+    Returns the two question ids. The seed's assignments are disjoint, so `analyst` reaches only
+    Acme and `other_analyst` only Northwind -- the rows exist, and neither principal may name the
+    other's engagement.
+    """
+    from tests.conftest import NORTHWIND_QUOTE
+
+    acme = _index(fixture, analyst, ACME)
+    northwind = _index(fixture, other_analyst, NORTHWIND)
+    (ours,) = fixture.store.record_questions(
+        analyst,
+        ACME,
+        [NewQuestion("How is three-way matching done?", "process", [acme[CLERK]], "ours")],
+    )
+    (theirs,) = fixture.store.record_questions(
+        other_analyst,
+        NORTHWIND,
+        [
+            NewQuestion(
+                "How does remittance advice arrive?", "data", [northwind[AR_NOTES]], "theirs"
+            )
+        ],
+    )
+    fixture.store.record_subagent_run(
+        analyst, ACME, question_id=ours.id, state="ok", turns=1, tokens=10
+    )
+    fixture.store.record_subagent_run(
+        other_analyst,
+        NORTHWIND,
+        question_id=theirs.id,
+        state="failed",
+        turns=2,
+        tokens=20,
+        error_category=ErrorCategory.TRANSIENT,
+    )
+    fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(ours.id, "Matching is manual.", acme[CLERK], ACME_QUOTE, 0.9)],
+        fixture.acme_library,
+    )
+    fixture.store.record_claims(
+        other_analyst,
+        NORTHWIND,
+        [NewClaim(theirs.id, "Remittance is retyped.", northwind[AR_NOTES], NORTHWIND_QUOTE, 0.9)],
+        fixture.northwind_library,
+    )
+    return ours.id, theirs.id
+
+
+def test_claims_returns_only_the_named_engagements_rows(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """Both branches, both directions. Unfiltered, this is the leak that reaches synthesis:
+    `collect_evidence` calls `claims(verified_only=True)` and the quotes go into the prompt."""
+    ours, theirs = _in_both_engagements(fixture, analyst, other_analyst)
+
+    for verified_only in (False, True):
+        acme = fixture.store.claims(analyst, ACME, verified_only=verified_only)
+        assert {claim.engagement_id for claim in acme} == {ACME}
+        assert {claim.question_id for claim in acme} == {ours}
+        assert [claim.text for claim in acme] == ["Matching is manual."]
+
+        northwind = fixture.store.claims(other_analyst, NORTHWIND, verified_only=verified_only)
+        assert {claim.engagement_id for claim in northwind} == {NORTHWIND}
+        assert {claim.question_id for claim in northwind} == {theirs}
+        assert [claim.text for claim in northwind] == ["Remittance is retyped."]
+
+
+def test_questions_returns_only_the_named_engagements_rows(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    ours, theirs = _in_both_engagements(fixture, analyst, other_analyst)
+
+    acme = fixture.store.questions(analyst, ACME)
+    assert {question.engagement_id for question in acme} == {ACME}
+    assert [question.id for question in acme] == [ours]
+
+    northwind = fixture.store.questions(other_analyst, NORTHWIND)
+    assert {question.engagement_id for question in northwind} == {NORTHWIND}
+    assert [question.id for question in northwind] == [theirs]
+
+
+def test_subagent_runs_returns_only_the_named_engagements_rows(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """`subagent_runs` joins through `question` for its owner filter, so the leak would carry the
+    other engagement's failure record into this engagement's coverage block."""
+    ours, theirs = _in_both_engagements(fixture, analyst, other_analyst)
+
+    acme = fixture.store.subagent_runs(analyst, ACME)
+    assert [run.question_id for run in acme] == [ours]
+    assert [run.state for run in acme] == ["ok"]
+
+    northwind = fixture.store.subagent_runs(other_analyst, NORTHWIND)
+    assert [run.question_id for run in northwind] == [theirs]
+    assert [run.state for run in northwind] == ["failed"]
+
+
+def test_a_library_rooted_here_but_labelled_for_the_other_engagement_is_refused(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The mirror of `test_a_library_whose_label_and_root_disagree_is_refused`.
+
+    That test moves the *root* and leaves the label, which the resolved-root check catches. This
+    one moves the *label* and leaves the root, which only the label check catches -- so without
+    it, dropping `library.engagement_id != engagement_id` left the suite green (issue #53).
+    Accepted, `document_id()` would namespace every id to the wrong engagement.
+    """
+    from workbench.core.sources import SourceLibrary
+
+    mislabelled = SourceLibrary(
+        fixture.config.engagement_sources_root(ACME),
+        engagement_id=NORTHWIND,
+        max_file_bytes=fixture.config.max_source_file_bytes,
+        max_run_bytes=fixture.config.max_source_run_bytes,
+    )
+    with pytest.raises(InvalidInput) as refusal:
+        fixture.store.index_sources(analyst, ACME, mislabelled)
+    assert refusal.value.category.value == "validation"
