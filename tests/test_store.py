@@ -312,8 +312,10 @@ def test_a_quote_the_library_refuses_to_check_is_recorded_unverified(
     `wb trace` prints it, `wb demo` counts it, and zero-claim gap detection reads it -- so a
     refusal recorded as `verified: true` is a corrupted record, not a cosmetic one.
 
-    Two of `verify_quote`'s refusals are reachable from here. A quote above
-    `MAX_QUOTE_CHARS` is not: `MAX_TEXT_CHARS` equals it, so `_text` refuses the claim
+    Three of `verify_quote`'s four refusals are reachable from a caller -- a quote under
+    the floor, a document gone from disk, and a document that is no longer decodable -- and
+    there is a test for each. The fourth is **not** reachable: a quote above
+    `MAX_QUOTE_CHARS` meets `MAX_TEXT_CHARS`, which equals it, so `_text` refuses the claim
     outright before the library is asked.
     """
     index = _index(fixture, analyst, ACME)
@@ -351,6 +353,27 @@ def test_a_claim_whose_document_has_gone_from_disk_is_recorded_unverified(
     )
     assert claim.verified is False
     assert fixture.store.claim(analyst, claim.id).verified is False
+
+
+def test_a_claim_whose_document_no_longer_decodes_is_recorded_unverified(
+    fixture: Fixture, analyst: Principal
+) -> None:
+    """The third reachable route: the file is there and readable, and is not UTF-8.
+
+    `SourceUnreadable` rather than the `InvalidInput` of the two above, so this covers the
+    other exception class the branch folds -- and it is the realistic one, because a pack
+    regenerated with the wrong encoding leaves every row in place.
+    """
+    index = _index(fixture, analyst, ACME)
+    question_id = _one_question(fixture, analyst, index[CLERK])
+    (fixture.config.engagement_sources_root(ACME) / CLERK).write_bytes(b"\xff\xfe not utf-8")
+    (claim,) = fixture.store.record_claims(
+        analyst,
+        ACME,
+        [NewClaim(question_id, "Matching is manual.", index[CLERK], ACME_QUOTE, 0.9)],
+        fixture.acme_library,
+    )
+    assert claim.verified is False
 
 
 def test_a_claim_naming_another_engagements_document_is_refused(

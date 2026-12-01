@@ -172,10 +172,12 @@ def test_a_document_that_left_the_index_fails_its_whole_question(
     `test_a_dropped_question_leaves_the_survivor_answered` passes either way.
 
     Checked while writing this: it is the **assignment** that carries the rule, not the
-    `break`. Swapping only the `break` for a `continue` changes nothing observable, because
-    `missing` is already set by then -- the loop just resolves the remaining ids and throws
-    them away. So this test fails on the mutation the issue named and is correctly silent on
-    the one that is a no-op.
+    `break`. Swapping only the `break` for a `continue` changes nothing this test can see,
+    because `missing` is already set by then and `run_one` ignores `paths` entirely once it
+    is. So this test fails on the mutation the issue named and is correctly silent on the
+    narrower one -- which is worth knowing before re-running it. "Silent", not "a no-op":
+    `continue` goes on resolving the remaining ids, so a later id raising anything other than
+    `NotFound` would propagate out of `_answer_all` rather than never being reached.
 
     The row is removed by making the re-check miss, because that is the race as it would
     actually happen: between two transactions, with the plan already written.
@@ -210,7 +212,7 @@ def test_a_document_that_left_the_index_fails_its_whole_question(
     result = asyncio.run(pack.coordinator(source).discover(pack_analyst, ACME, budget=_budget()))
 
     assert [o.state for o in result.outcomes] == ["failed"]
-    assert result.outcomes[0].error_category is not None
+    assert result.outcomes[0].error_category is ErrorCategory.VALIDATION
     assert result.outcomes[0].is_retryable is False
     # Nothing was answered off the surviving document: a partial answer recorded `ok` is the
     # failure this test exists for.

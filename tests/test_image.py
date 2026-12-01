@@ -220,6 +220,12 @@ def test_the_architecture_check_rejects_a_wrong_arch_adapter(tmp_path: Path) -> 
     its failure mode is the expensive one: a Lambda that fails init on every invoke (#29).
     """
     script = _run_block_containing("e_machine")
+    # The extractor selects by a token, so a future Dockerfile that folded this step into a
+    # larger `RUN` would hand this test somebody else's commands to execute as root. Fenced
+    # here rather than in the helper, because it is this test that runs what comes back.
+    assert script.startswith("set -eu"), "the architecture check is no longer its own RUN step"
+    for forbidden in ("apt-get", "useradd", "rm ", "curl", "chmod"):
+        assert forbidden not in script, f"the extracted step would run {forbidden!r}"
     adapter = tmp_path / "lambda-adapter"
     adapter.write_bytes(_elf(E_MACHINE["amd64"]))
     scripted = script.replace("/opt/extensions/lambda-adapter", str(adapter))
@@ -243,8 +249,14 @@ def test_the_architecture_check_rejects_a_wrong_arch_adapter(tmp_path: Path) -> 
     mismatch = run("arm64")
     assert mismatch.returncode != 0, "a wrong-architecture adapter must fail the build"
     assert "e_machine" in mismatch.stderr
-    # And a platform neither case names fails rather than skipping the check.
-    assert run("riscv64").returncode != 0
+    # And a platform neither case names fails rather than skipping the check. The message is
+    # asserted, not just the exit code: with the catch-all arm neutered to `*) ;;` the step
+    # still exits non-zero, because `set -u` trips on the unset `want` -- so an exit code
+    # alone would let the arm's own diagnostic be deleted undetected, which is the very
+    # shape of defect this change exists to close.
+    unsupported = run("riscv64")
+    assert unsupported.returncode != 0
+    assert "unsupported TARGETARCH" in unsupported.stderr
 
 
 def test_the_architecture_fixture_is_the_shape_od_reads() -> None:

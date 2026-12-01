@@ -108,12 +108,16 @@ def test_an_answer_key_under_another_name_is_refused(tmp_path: Path) -> None:
     assert ".json" not in ALLOWED_SUFFIXES, "JSON is the pack's answer-key format"
     root = tmp_path / "pack"
     root.mkdir()
+    # Two structured formats, so the behavioural half of this test is not specific to the one
+    # the constant check above already names.
     (root / "facts.json").write_text('{"planted": ["manual matching"]}\n', encoding="utf-8")
+    (root / "facts.yaml").write_text("planted:\n  - manual matching\n", encoding="utf-8")
     (root / "evidence.md").write_text("# evidence\n\nSomething said once.\n", encoding="utf-8")
     library = _library(root)
     assert [ref.path for ref in library.list_documents()] == ["evidence.md"]
-    with pytest.raises(SourceRefused):
-        library.read("facts.json")
+    for key in ("facts.json", "facts.yaml"):
+        with pytest.raises(SourceRefused):
+            library.read(key)
 
 
 # ---- the root -----------------------------------------------------------------------------
