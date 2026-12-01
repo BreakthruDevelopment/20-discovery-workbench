@@ -8,8 +8,13 @@ import pytest
 from agent_container.core.tool import ErrorCategory
 
 from tests.conftest import ACME, ACME_QUOTE, NORTHWIND, Fixture
-from workbench.core.errors import AccessDenied, InvalidInput, NotFound
-from workbench.core.principals import Principal
+from workbench.core.errors import (
+    AccessDenied,
+    CoverageGapsPresent,
+    InvalidInput,
+    NotFound,
+)
+from workbench.core.principals import Principal, Role
 from workbench.core.sources import SourceRef
 from workbench.core.store import NewClaim, NewQuestion, Store
 
@@ -670,7 +675,7 @@ AR_NOTES = "ar-notes.md"
 def _in_both_engagements(
     fixture: Fixture, analyst: Principal, other_analyst: Principal
 ) -> tuple[str, str]:
-    """A question, a subagent run and a verified claim in each engagement.
+    """A question, a subagent run and two verified claims in each engagement.
 
     Returns the two question ids. The seed's assignments are disjoint, so `analyst` reaches only
     Acme and `other_analyst` only Northwind -- the rows exist, and neither principal may name the
@@ -807,3 +812,87 @@ def test_a_library_rooted_here_but_labelled_for_the_other_engagement_is_refused(
     with pytest.raises(InvalidInput) as refusal:
         fixture.store.index_sources(analyst, ACME, mislabelled)
     assert refusal.value.category.value == "validation"
+
+
+# ---- the owner filter in the gap check and the finalisation record -------------------------
+#
+# The last of the class #57 and #59 closed. `_in_both_engagements` already records an `ok` run in
+# Acme and a `failed` one in Northwind, which is exactly the shape these need: unfiltered, Acme
+# inherits Northwind's failure (issue #60).
+
+
+def test_failed_run_question_ids_names_only_the_named_engagements_questions(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """Acme's run succeeded and Northwind's failed, so an unfiltered query hands Acme a gap that
+    belongs to another engagement -- and leaks that engagement's question id doing it."""
+    _ours, theirs = _in_both_engagements(fixture, analyst, other_analyst)
+
+    assert fixture.store.failed_run_question_ids(analyst, ACME) == ()
+    assert fixture.store.failed_run_question_ids(other_analyst, NORTHWIND) == (theirs,)
+
+
+def test_another_engagements_failed_run_does_not_block_finalising_this_one(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """`finalise`'s gap check runs `_failed_question_ids` inside its own transaction.
+
+    Unfiltered it is not only a leak but a refusal that should never happen: a lead could not
+    finalise clean work, and `--accept-gaps` would be the only way through, recording an
+    acceptance of gaps that do not exist.
+    """
+    _in_both_engagements(fixture, analyst, other_analyst)
+    lead = fixture.store.load_principal("lead-parrott", Role.LEAD)
+
+    assert fixture.store.finalise(lead, ACME).state == "final"
+    assert fixture.store.finalisation_accepted_gaps(lead, ACME) is False
+
+    # And the converse still holds: Northwind's own failed run does block its own finalise.
+    northwind_lead = fixture.store.load_principal("lead-okafor", Role.LEAD)
+    with pytest.raises(CoverageGapsPresent):
+        fixture.store.finalise(northwind_lead, NORTHWIND)
+
+
+def test_finalisation_accepted_gaps_answers_only_for_the_named_engagement(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """Two engagements finalised with different flags, plus the `NotFound` the docstring promises.
+
+    Acme's `finalisation` row is inserted first, so an unfiltered `fetchone()` answers with Acme's
+    flag for both -- and answers at all for an engagement that was never finalised.
+    """
+    _in_both_engagements(fixture, analyst, other_analyst)
+    lead = fixture.store.load_principal("lead-parrott", Role.LEAD)
+    northwind_lead = fixture.store.load_principal("lead-okafor", Role.LEAD)
+
+    fixture.store.finalise(lead, ACME)
+    # Northwind is not finalised yet: an open engagement has no answer, it is not `False`.
+    with pytest.raises(NotFound):
+        fixture.store.finalisation_accepted_gaps(northwind_lead, NORTHWIND)
+
+    fixture.store.finalise(northwind_lead, NORTHWIND, accept_gaps=True)
+    assert fixture.store.finalisation_accepted_gaps(lead, ACME) is False
+    assert fixture.store.finalisation_accepted_gaps(northwind_lead, NORTHWIND) is True
+
+
+def test_finalisation_records_which_lead_closed_each_engagement(
+    fixture: Fixture, analyst: Principal, other_analyst: Principal
+) -> None:
+    """`finalisation.finalised_by` is the row that answers "who closed this".
+
+    Nothing asserted that column: the assertion that looks like it does --
+    `readout.finalised_by` in `test_sponsor_reads_a_final_readout` -- is on a different table,
+    written by the sibling `UPDATE readout` statement. So the value could be constant or wrong.
+    """
+    _in_both_engagements(fixture, analyst, other_analyst)
+    lead = fixture.store.load_principal("lead-parrott", Role.LEAD)
+    northwind_lead = fixture.store.load_principal("lead-okafor", Role.LEAD)
+    fixture.store.finalise(lead, ACME)
+    fixture.store.finalise(northwind_lead, NORTHWIND, accept_gaps=True)
+
+    recorded = dict(
+        fixture.store._connection.execute(
+            "SELECT engagement_id, finalised_by FROM finalisation"
+        ).fetchall()
+    )
+    assert recorded == {ACME: "lead-parrott", NORTHWIND: "lead-okafor"}
