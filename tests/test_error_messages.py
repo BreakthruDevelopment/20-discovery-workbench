@@ -44,6 +44,12 @@ from workbench.core.store import NewClaim, NewQuestion
 #: Distinctive enough that a substring match cannot be a coincidence.
 MARKER = "zzmarkerzz-leaked-value"
 
+#: 15 characters: under `MIN_QUOTE_CHARS` (16), so it reaches the short-quote refusal while
+#: staying long enough to find in a message. The old case passed `MARKER[:4]`, truncated to
+#: satisfy the precondition -- and the detectability went with it, so `MARKER not in message`
+#: was vacuous for exactly the refusal that case existed to cover.
+SHORT_MARKER = "zzshortzzleakzz"
+
 
 def _refusals(fixture: Fixture, analyst: Principal) -> list[tuple[str, Callable[[], object]]]:
     """One callable per refusal that takes caller-supplied input, each poisoned with MARKER."""
@@ -92,13 +98,34 @@ def _refusals(fixture: Fixture, analyst: Principal) -> list[tuple[str, Callable[
                 library,
             ),
         ),
+        (
+            "overlong question text",
+            lambda: store.record_questions(
+                analyst, ACME, [NewQuestion(MARKER * 200, "process", [doc_id], "r")]
+            ),
+        ),
+        (
+            "overlong claim text",
+            lambda: store.record_claims(
+                analyst,
+                ACME,
+                [NewClaim(question.id, MARKER * 200, doc_id, ACME_QUOTE, 0.5)],
+                library,
+            ),
+        ),
+        (
+            "overlong readout section",
+            lambda: store.save_readout(
+                analyst, ACME, maturity=[MARKER] * 2_000, outcomes=[], roadmap=[], coverage={}
+            ),
+        ),
         ("path outside the root", lambda: library.read(f"../{MARKER}/notes.md")),
         ("absolute path", lambda: library.read(f"/{MARKER}")),
         ("refused extension", lambda: library.read(f"{MARKER}.json")),
         ("refused manifest", lambda: library.read("manifest.json")),
         ("missing document", lambda: library.read(f"{MARKER}.md")),
         ("padded path", lambda: library.read(f" {MARKER}.md")),
-        ("short quote", lambda: library.verify_quote(refs[0].path, MARKER[:4])),
+        ("short quote", lambda: library.verify_quote(refs[0].path, SHORT_MARKER)),
         ("overlong quote", lambda: library.verify_quote(refs[0].path, MARKER * 500)),
         ("empty principal id", lambda: store.load_principal("   ", Role.ANALYST)),
     ]
@@ -118,7 +145,6 @@ _NOTHING_TO_LEAK = {
     "Store.subagent_runs",
     "Store.claims",
     "Store.readout",
-    "Store.save_readout",
     "Store.failed_run_question_ids",
     "Store.finalise",
     "Store.finalisation_accepted_gaps",
@@ -146,6 +172,9 @@ _COVERED = {
     "document outside the engagement": "Store.record_questions",
     "question outside the engagement": "Store.record_subagent_run",
     "bad run state": "Store.record_subagent_run",
+    "overlong question text": "Store.record_questions",
+    "overlong claim text": "Store.record_claims",
+    "overlong readout section": "Store.save_readout",
     "claim document outside the engagement": "Store.record_claims",
     "path outside the root": "SourceLibrary.read",
     "absolute path": "SourceLibrary.read",
@@ -166,6 +195,7 @@ def test_no_refusal_echoes_its_input(fixture: Fixture, analyst: Principal) -> No
             call()
         message = str(refusal.value)
         assert MARKER not in message, f"{label} leaked its input: {message}"
+        assert SHORT_MARKER not in message, f"{label} leaked its input: {message}"
     assert {label for label, _ in cases} == set(_COVERED)
 
 
