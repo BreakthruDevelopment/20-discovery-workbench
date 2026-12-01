@@ -260,3 +260,30 @@ def test_a_sponsor_holds_exactly_one_action() -> None:
     from workbench.core.principals import _ALLOWED
 
     assert _ALLOWED[Role.SPONSOR] == frozenset({Action.READ_READOUT})
+
+
+def test_each_sponsor_reads_its_own_engagements_readout(fixture: Fixture) -> None:
+    """`readout()`'s owner filter, which only `seed.sql`'s row order was hiding.
+
+    The seed inserts `acme-p2p` before `northwind-ar`, so an unfiltered `fetchone()` returns
+    Acme's row for either sponsor and every existing test still passes -- no test read a
+    *Northwind* readout. Dropping the filter therefore left the suite green (issue #53). The
+    refusal direction is covered by `test_sponsor_is_refused_another_engagements_final_readout`;
+    this is the allowed direction, which is where a wrong row would actually be served.
+    """
+    acme_lead = fixture.store.load_principal("lead-parrott", Role.LEAD)
+    northwind_lead = fixture.store.load_principal("lead-okafor", Role.LEAD)
+    acme_sponsor = fixture.store.load_principal("sponsor-acme", Role.SPONSOR)
+    northwind_sponsor = fixture.store.load_principal("sponsor-northwind", Role.SPONSOR)
+    fixture.store.finalise(acme_lead, ACME)
+    fixture.store.finalise(northwind_lead, NORTHWIND)
+
+    theirs = fixture.store.readout(northwind_sponsor, NORTHWIND)
+    assert theirs.engagement_id == NORTHWIND
+    assert theirs.id == "readout-northwind-ar"
+    assert theirs.finalised_by == "lead-okafor"
+
+    ours = fixture.store.readout(acme_sponsor, ACME)
+    assert ours.engagement_id == ACME
+    assert ours.id == "readout-acme-p2p"
+    assert ours.finalised_by == "lead-parrott"
