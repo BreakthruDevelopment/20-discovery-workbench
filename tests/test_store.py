@@ -13,6 +13,7 @@ from workbench.core.errors import (
     CoverageGapsPresent,
     InvalidInput,
     NotFound,
+    SourceUnreadable,
 )
 from workbench.core.principals import Principal, Role
 from workbench.core.sources import MIN_QUOTE_CHARS, SourceRef
@@ -317,6 +318,10 @@ def test_a_quote_the_library_refuses_to_check_is_recorded_unverified(
     there is a test for each. The fourth is **not** reachable: a quote above
     `MAX_QUOTE_CHARS` meets `MAX_TEXT_CHARS`, which equals it, so `_text` refuses the claim
     outright before the library is asked.
+
+    Both exception classes the branch folds are covered: this one raises `InvalidInput`, and
+    the two file-level tests below raise `SourceUnreadable` -- including the missing file,
+    because `_read_bytes` maps every `OSError` to it.
     """
     index = _index(fixture, analyst, ACME)
     question_id = _one_question(fixture, analyst, index[CLERK])
@@ -338,7 +343,7 @@ def test_a_claim_whose_document_has_gone_from_disk_is_recorded_unverified(
 ) -> None:
     """The second route into the same branch: the index holds the row, the file does not.
 
-    The quote here is verbatim in the committed text, so this claim would be `verified: true`
+    The quote here is verbatim in the fixture text, so this claim would be `verified: true`
     if the file were still readable -- which is what makes it the counter-example rather than
     a restatement of the fabricated-quote test.
     """
@@ -360,13 +365,17 @@ def test_a_claim_whose_document_no_longer_decodes_is_recorded_unverified(
 ) -> None:
     """The third reachable route: the file is there and readable, and is not UTF-8.
 
-    `SourceUnreadable` rather than the `InvalidInput` of the two above, so this covers the
-    other exception class the branch folds -- and it is the realistic one, because a pack
-    regenerated with the wrong encoding leaves every row in place.
+    The realistic one, because a pack regenerated with the wrong encoding leaves every row
+    in place. Overwriting the file also removes the quote from it, so `verified is False`
+    would hold even if `verify_quote` merely returned `False` -- the refusal is therefore
+    asserted directly on the library as well, so this test is pinned to the branch it is
+    about rather than to the absence of the text.
     """
     index = _index(fixture, analyst, ACME)
     question_id = _one_question(fixture, analyst, index[CLERK])
     (fixture.config.engagement_sources_root(ACME) / CLERK).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(SourceUnreadable):
+        fixture.acme_library.verify_quote(CLERK, ACME_QUOTE)
     (claim,) = fixture.store.record_claims(
         analyst,
         ACME,
@@ -374,6 +383,7 @@ def test_a_claim_whose_document_no_longer_decodes_is_recorded_unverified(
         fixture.acme_library,
     )
     assert claim.verified is False
+    assert fixture.store.claim(analyst, claim.id).verified is False
 
 
 def test_a_claim_naming_another_engagements_document_is_refused(

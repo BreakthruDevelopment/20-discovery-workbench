@@ -105,7 +105,10 @@ def test_an_answer_key_under_another_name_is_refused(tmp_path: Path) -> None:
     future pack carrying `facts.json` or `answers.json` beside the evidence: the answer key
     under a name the stem rule has never heard of.
     """
-    assert ".json" not in ALLOWED_SUFFIXES, "JSON is the pack's answer-key format"
+    # The whole set, not just `.json`: a positive allowlist is only as good as its
+    # narrowness, and naming one suffix left `.yml` a survivor. Widening it should be a
+    # decision somebody makes here, in this test, and not a line in a constant.
+    assert frozenset({".md", ".txt", ".csv"}) == ALLOWED_SUFFIXES
     root = tmp_path / "pack"
     root.mkdir()
     # Two structured formats, so the behavioural half of this test is not specific to the one

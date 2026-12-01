@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -224,8 +225,15 @@ def test_the_architecture_check_rejects_a_wrong_arch_adapter(tmp_path: Path) -> 
     # larger `RUN` would hand this test somebody else's commands to execute as root. Fenced
     # here rather than in the helper, because it is this test that runs what comes back.
     assert script.startswith("set -eu"), "the architecture check is no longer its own RUN step"
-    for forbidden in ("apt-get", "useradd", "rm ", "curl", "chmod"):
-        assert forbidden not in script, f"the extracted step would run {forbidden!r}"
+    # Whole words, because a substring match is its own spurious failure: `"rm "` is inside
+    # `"platform "`, so rewording the unsupported-platform message would have failed this
+    # for no reason. A denylist is a smoke alarm rather than a seal -- the `set -eu` check
+    # above is the real shape assertion -- so it names the commands a build step of this
+    # kind would plausibly carry, not every way to touch a disk.
+    for forbidden in ("apt-get", "apk", "pip", "useradd", "rm", "mv", "dd", "curl", "chmod"):
+        assert not re.search(rf"\b{re.escape(forbidden)}\b", script), (
+            f"the extracted step would run {forbidden!r}: it is no longer the arch check alone"
+        )
     adapter = tmp_path / "lambda-adapter"
     adapter.write_bytes(_elf(E_MACHINE["amd64"]))
     scripted = script.replace("/opt/extensions/lambda-adapter", str(adapter))
