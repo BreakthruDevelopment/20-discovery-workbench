@@ -247,12 +247,19 @@ def test_finalise_refuses_the_gap_unless_it_is_accepted(
         ["finalise", ACME, *_who("lead-parrott", "lead"), "--accept-gaps"], capsys
     )
     assert code == 0, accepted
-    # The whole block, not three `in` checks: `render_finalisation` owns these four lines and
+    # The whole output, not three `in` checks: `render_finalisation` owns these four lines and
     # `test_readout_render.py` pins what it returns, but neither notices a *fifth* line printed
     # beside the renderer call -- a later slice adding `print(f"readout: {readout.id}")` to
-    # `run_finalise` would have left every `in` assertion green. Compared as the tail of the
-    # output so the refusal lines above it stay out of it.
-    assert accepted.splitlines()[-4:] == [
+    # `run_finalise` would have left every `in` assertion green.
+    #
+    # Whole output rather than a `[-4:]` tail, which the #74 re-review measured as one-directional:
+    # a tail slice catches a print *appended* below the block and silently drops one *prepended*
+    # above it -- and an unguarded raw print of a stored id at this site is precisely what #73 is
+    # about, so the sabotage the anchor missed was the threat model. No slice is needed: `_run`
+    # ends in `capsys.readouterr().out`, which drains the buffer, so the refusal output from the
+    # preceding `_run` is not in `accepted` -- it holds this invocation's four lines and nothing
+    # else, however the refusal above it changes.
+    assert accepted.splitlines() == [
         f"engagement: {ACME}",
         "state: final",
         "finalised_by: lead-parrott",
