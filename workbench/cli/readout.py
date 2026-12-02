@@ -29,7 +29,7 @@ from workbench.core.errors import WorkbenchError
 from workbench.core.principals import Principal, Role
 from workbench.core.sources import SourceLibrary
 from workbench.core.store import READOUT_FINAL, Claim, Store
-from workbench.readout.render import render_readout, render_trace
+from workbench.readout.render import render_finalisation, render_readout, render_trace
 from workbench.readout.synthesis import replay_provider, synthesise
 
 
@@ -119,10 +119,7 @@ def run_finalise(args: argparse.Namespace) -> int:
             accepted = store.finalisation_accepted_gaps(principal, args.engagement)
     except WorkbenchError as exc:
         return _fail(exc)
-    print(f"engagement: {readout.engagement_id}")
-    print(f"state: {readout.state}")
-    print(f"finalised_by: {readout.finalised_by or ''}")
-    print(f"accept_gaps: {str(accepted).lower()}")
+    print(render_finalisation(readout=readout, accepted=accepted), end="")
     return 0
 
 

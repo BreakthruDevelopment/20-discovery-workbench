@@ -40,7 +40,7 @@ from workbench.core.errors import CoverageGapsPresent, WorkbenchError
 from workbench.core.principals import Principal, Role
 from workbench.core.sources import SourceLibrary
 from workbench.core.store import Readout, Store
-from workbench.readout.render import render_readout, render_trace
+from workbench.readout.render import render_finalisation, render_readout, render_trace
 from workbench.readout.synthesis import replay_provider, synthesise
 from workbench.readout.text import one_line, safe_token
 
@@ -168,10 +168,7 @@ def _open(config: Config) -> Store:
 
 
 def _print_final(readout: Readout, accepted: bool) -> None:
-    print(f"engagement: {safe_token(readout.engagement_id, limit=128)}")
-    print(f"state: {safe_token(readout.state, limit=16)}")
-    print(f"finalised_by: {safe_token(readout.finalised_by or '', limit=128)}")
-    print(f"accept_gaps: {str(accepted).lower()}")
+    print(render_finalisation(readout=readout, accepted=accepted), end="")
 
 
 def _print_error(exc: WorkbenchError) -> None:

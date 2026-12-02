@@ -312,3 +312,110 @@ def test_an_inverted_roi_range_is_dropped() -> None:
 def test_a_non_finite_roi_bound_is_dropped(bound: float) -> None:
     assert _assemble(_roi(low=bound, high=bound)) is None
     assert _assemble(_roi(low=1, high=bound)) is None
+
+
+# ---- the finalisation lines -------------------------------------------------------------------
+
+
+def _final(
+    *,
+    engagement_id: str = ACME,
+    state: str = "final",
+    finalised_by: str | None = "lead-parrott",
+) -> Readout:
+    return Readout(
+        engagement_id=engagement_id,
+        id="r-1",
+        state=state,
+        maturity=[],
+        outcomes=[],
+        roi=None,
+        roadmap=[],
+        coverage={"questions_total": 1, "answered": 1, "failed": 0, "gaps": []},
+        finalised_by=finalised_by,
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "hostile", "limit"),
+    [
+        ("engagement_id", f"{ACME}\r engagement: not-this-one", 128),
+        ("state", "final\r state: draft", 16),
+        ("finalised_by", "lead-parrott\r finalised_by: someone-else", 128),
+    ],
+)
+def test_no_finalisation_value_can_forge_one_of_the_other_lines(
+    field: str, hostile: str, limit: int
+) -> None:
+    """All three stored values are guarded, not just the id #73 was filed about.
+
+    `render_finalisation` prints four lines of which three are stored strings, and each of the
+    three can forge either of the other two: a `\\r` turns one line into two that read as this
+    function's own output, and the second copy is the one a person sees last. One parametrised
+    case per field, so dropping any one of the three `safe_token` calls fails this test.
+    """
+    from workbench.readout.render import render_finalisation
+
+    out = render_finalisation(readout=_final(**{field: hostile}), accepted=False)
+    lines = out.splitlines()
+
+    # Four lines, in order, each label exactly once: a forged line would make five.
+    assert [line.split(":", 1)[0] for line in lines] == [
+        "engagement",
+        "state",
+        "finalised_by",
+        "accept_gaps",
+    ]
+    assert [c for c in out if c != "\n" and not c.isprintable()] == []
+    assert "\r" not in out
+    assert out.count("\n") == len(lines) == 4
+    # The `isspace()` half: stripping only non-printables leaves the forged tail legible *inside*
+    # the line (`state: final state: draft`) -- one line, no control characters, still a forgery.
+    # So the property is that each rendered value is a single run of non-space characters, and
+    # non-empty, since `safe_token` returns "" for whitespace-only input and an empty value would
+    # satisfy every assertion above while naming nothing (#72's re-review).
+    for line in lines[:3]:
+        value = line.split(": ", 1)[1]
+        assert value == "".join(value.split()), line
+        assert value != "", line
+    assert lines[0].split(": ", 1)[1].startswith(ACME)
+    # The cap, pinned per field at the value the three pre-existing sites already use, so the five
+    # print sites do not disagree about it. A long value is its own case: the `\r` payloads above
+    # are all shorter than their caps, so nothing in them reaches the truncation.
+    long_value = "x" * (limit + 50)
+    capped = render_finalisation(readout=_final(**{field: long_value}), accepted=False)
+    rendered = capped.splitlines()[["engagement_id", "state", "finalised_by"].index(field)]
+    assert len(rendered.split(": ", 1)[1]) == limit
+
+
+def test_finalised_by_renders_as_empty_when_the_store_holds_none() -> None:
+    """`finalised_by` is nullable, and the line is printed for a draft too. `or ''` must survive
+    the move into the renderer: a `None` reaching `safe_token` is a TypeError, not an empty line.
+    """
+    from workbench.readout.render import render_finalisation
+
+    out = render_finalisation(readout=_final(state="draft", finalised_by=None), accepted=True)
+    # The trailing space is the format string's, and is what `cli/demo.py` has printed since 20.6;
+    # the move into the renderer must not change a byte of this output.
+    assert out.splitlines() == [
+        f"engagement: {ACME}",
+        "state: draft",
+        "finalised_by: ",
+        "accept_gaps: true",
+    ]
+
+
+def test_both_finalisation_callers_go_through_the_one_renderer() -> None:
+    """The divergence pin, and the reason this is one function rather than two guarded copies.
+
+    #73 existed because these four lines were written twice -- guarded in `cli/demo.py`, raw in
+    `cli/readout.py`. A test that only checks the renderer would stay green if a later change
+    inlined the f-strings back into either caller, which is exactly how the first copy drifted.
+    `co_names` is read off the compiled function, so unlike a grep of the source it cannot be
+    satisfied by a mention in a comment or a docstring.
+    """
+    from workbench.cli.demo import _print_final
+    from workbench.cli.readout import run_finalise
+
+    for func in (run_finalise, _print_final):
+        assert "render_finalisation" in func.__code__.co_names, func.__qualname__

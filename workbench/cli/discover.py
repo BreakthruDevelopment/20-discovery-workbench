@@ -123,7 +123,7 @@ def _one_line(value: str, *, limit: int = 600) -> str:
 def _report(result: DiscoveryRun) -> None:
     """Coverage first, then the findings. A gap is never further down the page than a claim."""
     failed = result.failed
-    print(f"engagement: {result.engagement_id}")
+    print(f"engagement: {safe_token(result.engagement_id, limit=128)}")
     print(
         f"coverage: {len(result.questions)} question(s), "
         f"{len(result.questions) - len(failed)} answered, {len(failed)} failed"
