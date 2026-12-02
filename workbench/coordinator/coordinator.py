@@ -331,8 +331,13 @@ class DiscoveryCoordinator:
             # so a value outside the set means the row was changed underneath us. That is this
             # question's failure, as a row: returned here, inside `run_one`, so the recording loop
             # gives it a `subagent_run` like any other failed attempt -- not raised in the
-            # `prepared` loop, which would leave every question of the run unrecorded. The message
-            # is fixed text: the offending value is never echoed.
+            # `prepared` loop, which would leave every question of the run unrecorded.
+            #
+            # The *message* is fixed text, so the refusal itself never echoes the offending value.
+            # The value does still travel as data -- the `question` row it came from, and
+            # `SubagentOutcome.specialist`, which `wb discover` prints on the GAP line -- because
+            # that is what the store holds, not a message about it. Read the claim as being about
+            # this refusal, not about the column.
             try:
                 specialist = Specialist(question.specialist)
             except ValueError:

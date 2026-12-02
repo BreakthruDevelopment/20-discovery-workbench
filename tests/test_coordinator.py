@@ -339,7 +339,10 @@ def test_a_specialist_outside_the_closed_set_fails_only_its_own_question(
     # And the value is nowhere a message could carry it: not the recorded run rows, not the
     # outcome's other fields, not the claims. (`outcome.specialist` and the question row are
     # the stored data itself, which is what the store holds and not a message about it.)
-    assert bad not in repr(rows) + repr([tuple(r) for r in rows])
+    # `repr` of a `sqlite3.Row` is opaque (`<sqlite3.Row object at 0x...>`), so sweeping it would
+    # be an assertion that cannot fail. The rows are compared as tuples, which do carry their
+    # values.
+    assert bad not in repr([tuple(r) for r in rows])
     assert bad not in repr(replace(first, specialist="")) + repr(result.claims)
 
 
