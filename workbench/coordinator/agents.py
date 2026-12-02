@@ -23,6 +23,7 @@ from agent_container.core.messages import ModelRequest, ToolChoice
 from agent_container.core.provider import ModelProvider
 
 from .prompts import PLAN_SYSTEM, answer_system
+from .schemas import Specialist
 from .tools import ReadDocumentTool, SubmitAnswerTool, SubmitPlanTool
 
 
@@ -56,7 +57,7 @@ class SpecialistAgent(AgentLoop):
         self,
         provider: ModelProvider,
         *,
-        specialist: str,
+        specialist: Specialist,
         reader: ReadDocumentTool,
         submit: SubmitAnswerTool,
     ) -> None:
