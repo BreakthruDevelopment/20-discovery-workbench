@@ -150,5 +150,10 @@ def _report(result: DiscoveryRun) -> None:
             f"{outcome.turns} turn(s){note}"
         )
         for doc_id, reason in sorted(outcome.unread.items()):
-            print(f"      unread {doc_id}: {reason}")
+            # Loop locals off a `Mapping` field, so the sweep in `tests/test_print_guard.py`
+            # cannot reach these -- which is exactly why they are guarded by hand. Not a leak
+            # today (the keys are `question.doc_ids` or the `OFF_MANIFEST` constant, the values
+            # code-built or an `exc.code`), but that is a rule held in another module, which is
+            # the shape #71 was about.
+            print(f"      unread {safe_token(doc_id)}: {_one_line(reason, limit=300)}")
     print(f"strategy: {_one_line(result.strategy_note)}")
