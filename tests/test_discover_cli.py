@@ -322,3 +322,59 @@ def test_model_prose_cannot_carry_a_terminal_escape(
     assert "FORGED" in out  # the text is kept, on the strategy line, and owns no line of its own
     assert len([line for line in out.splitlines() if "FORGED" in line]) == 1
     assert out.splitlines()[-1].startswith("strategy: a plan")
+
+
+@pytest.mark.parametrize(
+    "specialist",
+    [
+        "process\r  GAP  q9 (process): none, retryable=false",
+        "process\x1b[2J\x1b[H",
+    ],
+    ids=["carriage-return-and-forged-gap", "terminal-escape"],
+)
+def test_a_stored_specialist_cannot_forge_a_line_or_carry_a_control_character(
+    specialist: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`SubagentOutcome.specialist` is the string read back from the row, so `_report` must guard
+    it at the print boundary like every other stored or model-derived value. Both the GAP line and
+    the ok-outcome line interpolate it; a failed and an ok outcome are rendered together here so
+    dropping either `safe_token` call fails this test."""
+    from agent_container.core.tool import ErrorCategory
+
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun, SubagentOutcome
+
+    failed = SubagentOutcome(
+        question_id="q-1",
+        seq=1,
+        specialist=specialist,
+        state="failed",
+        turns=1,
+        tokens=1,
+        error_category=ErrorCategory.BUSINESS,
+    )
+    ok = SubagentOutcome(
+        question_id="q-2", seq=2, specialist=specialist, state="ok", turns=3, tokens=1
+    )
+    run = DiscoveryRun(
+        engagement_id=ACME,
+        strategy_note="plan",
+        questions=(),
+        outcomes=(failed, ok),
+        claims=(),
+        dropped=(),
+        replanned=False,
+        source_documents=(),
+    )
+    _report(run)
+    out = capsys.readouterr().out
+
+    assert len([line for line in out.splitlines() if "GAP" in line.split("(")[0]]) == 1
+    assert [c for c in out if c != "\n" and not c.isprintable()] == []
+    assert "\r" not in out
+    assert out.count("\n") == len(out.splitlines())
+    gap = next(line for line in out.splitlines() if line.startswith("  GAP"))
+    assert gap.startswith("  GAP  q1 (process")
+    assert gap.endswith("): business, retryable=false")
+    assert "q2 (process" in out
+    assert out.rstrip().splitlines()[-1] == "strategy: plan"

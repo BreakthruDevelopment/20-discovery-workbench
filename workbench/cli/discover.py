@@ -24,6 +24,7 @@ from workbench.core.config import Config
 from workbench.core.errors import WorkbenchError
 from workbench.core.principals import EngagementState, Principal, Role
 from workbench.core.store import Store
+from workbench.readout.text import safe_token
 
 #: The committed recording. Beside this package's code, so the wheel carries it.
 FIXTURE = (
@@ -130,7 +131,7 @@ def _report(result: DiscoveryRun) -> None:
     for outcome in failed:
         category = outcome.error_category.value if outcome.error_category else "unknown"
         print(
-            f"  GAP  q{outcome.seq} ({outcome.specialist}): {category}, "
+            f"  GAP  q{outcome.seq} ({safe_token(outcome.specialist)}): {category}, "
             f"retryable={str(outcome.is_retryable).lower()}"
         )
     for dropped in result.dropped:
@@ -144,8 +145,9 @@ def _report(result: DiscoveryRun) -> None:
             continue
         note = " insufficient_evidence" if outcome.insufficient_evidence else ""
         print(
-            f"  q{outcome.seq} ({outcome.specialist}): {outcome.findings_recorded} recorded "
-            f"of {outcome.findings_offered} offered, {outcome.turns} turn(s){note}"
+            f"  q{outcome.seq} ({safe_token(outcome.specialist)}): "
+            f"{outcome.findings_recorded} recorded of {outcome.findings_offered} offered, "
+            f"{outcome.turns} turn(s){note}"
         )
         for doc_id, reason in sorted(outcome.unread.items()):
             print(f"      unread {doc_id}: {reason}")
