@@ -135,7 +135,7 @@ def _report(result: DiscoveryRun) -> None:
             f"retryable={str(outcome.is_retryable).lower()}"
         )
     for dropped in result.dropped:
-        print(f"  DROPPED question: {dropped.reason}")
+        print(f"  DROPPED question: {_one_line(dropped.reason, limit=300)}")
     print(
         f"claims: {len(result.verified_claims)} verified, "
         f"{len(result.unverified_claims)} not verified"
