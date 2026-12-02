@@ -5,11 +5,31 @@ and it took five review rounds and six distinct routes to close in app 17. The t
 sweep rather than as one assertion per call site, so a new accessor that echoes its argument is
 caught without anyone remembering to add a case: every refusal below is fed a marker value in the
 place a caller's value goes, and the marker must not appear in the message.
+
+**There are two sweeps, and one rule.** The first walks `Store`, `SourceLibrary` and
+`ReadDocumentTool` and catches `WorkbenchError`. The second walks the `field`-named helpers that
+sit outside that owner set -- the two pydantic validators and the two render shape checks -- which
+raise `ValueError` and `InvalidInput` rather than only `WorkbenchError`, and which a caller meets
+in different shapes: a model meets a validator's message as a **tool result**, not as an
+exception. Widening the first sweep to cover them would have meant one loop catching
+`(WorkbenchError, ValueError)` and asserting on two unrelated kinds of object, which hides what is
+actually being checked. So the decision made once, rather than per call site (issue #65): two
+sweeps, each poisoning what its own callers pass and asserting the same thing about what comes
+back, plus `test_every_field_named_helper_is_swept`, which reads the source and fails if a helper
+is added to either group without a case.
+
+The model-facing half is swept **through the tool result**, which is what the model actually reads
+back. App 17's `Tool.invoke` renders a `ValidationError` as its errors' `loc` and `msg` and does
+not include pydantic's own `input_value`, so `msg` -- the string these validators build -- is
+precisely the part that reaches the model. Asserting on `str(ValidationError)` instead would have
+been vacuous in the other direction: pydantic puts the input in that rendering itself, so the
+assertion would fail whatever our own messages said.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -119,6 +139,81 @@ def _refusals(fixture: Fixture, analyst: Principal) -> list[tuple[str, Callable[
                 analyst, ACME, maturity=[MARKER] * 2_000, outcomes=[], roadmap=[], coverage={}
             ),
         ),
+        # `_text`'s and `_json_section`'s NUL branches, and `_json_section`'s
+        # not-serialisable branch. #64 reached only the length branch of each helper, and all
+        # three siblings survived being mutated to echo their value (issue #65).
+        (
+            "NUL question text",
+            lambda: store.record_questions(
+                analyst, ACME, [NewQuestion(f"{MARKER}\x00", "process", [doc_id], "r")]
+            ),
+        ),
+        (
+            "NUL claim quote",
+            lambda: store.record_claims(
+                analyst,
+                ACME,
+                [NewClaim(question.id, "text", doc_id, f"{MARKER}\x00{ACME_QUOTE}", 0.5)],
+                library,
+            ),
+        ),
+        (
+            "NUL readout section",
+            lambda: store.save_readout(
+                analyst,
+                ACME,
+                maturity=[],
+                outcomes=[],
+                roadmap=[],
+                coverage={"note": f"{MARKER}\x00"},
+            ),
+        ),
+        # Each of these poisons a DIFFERENT section. The four sections share one
+        # `_json_section`, so one case covers the line but not a leak conditioned on the
+        # field name (`if field.startswith("readout.outcomes")`). Between these and the
+        # overlong case above, every section the store serialises is poisoned by some case.
+        #
+        # Field x BRANCH is not exhaustive, deliberately, and this is the honest statement
+        # of what is covered: each field reaches `_json_section` through one of its three
+        # branches here, not all three, so a leak gated on both a field and a branch (say
+        # `readout.maturity` in the not-serialisable branch alone) would still survive.
+        # Closing that is 20-odd cases for one more conjunct an attacker would have to
+        # guess; the per-field and per-branch halves are each closed, which is where the
+        # value is. Stated so the next reader does not rediscover it as a gap.
+        (
+            "not-serialisable readout outcomes",
+            lambda: store.save_readout(
+                analyst,
+                ACME,
+                maturity=[],
+                outcomes=[{"outcome": datetime(2026, 12, 1, tzinfo=UTC), "note": MARKER}],
+                roadmap=[],
+                coverage={},
+            ),
+        ),
+        (
+            "not-serialisable readout roadmap",
+            lambda: store.save_readout(
+                analyst,
+                ACME,
+                maturity=[],
+                outcomes=[],
+                roadmap=[{"phase": datetime(2026, 12, 1, tzinfo=UTC), "note": MARKER}],
+                coverage={},
+            ),
+        ),
+        (
+            "not-serialisable readout roi",
+            lambda: store.save_readout(
+                analyst,
+                ACME,
+                maturity=[],
+                outcomes=[],
+                roi={"driver": datetime(2026, 12, 1, tzinfo=UTC), "note": MARKER},
+                roadmap=[],
+                coverage={},
+            ),
+        ),
         ("path outside the root", lambda: library.read(f"../{MARKER}/notes.md")),
         ("absolute path", lambda: library.read(f"/{MARKER}")),
         ("refused extension", lambda: library.read(f"{MARKER}.json")),
@@ -175,6 +270,12 @@ _COVERED = {
     "overlong question text": "Store.record_questions",
     "overlong claim text": "Store.record_claims",
     "overlong readout section": "Store.save_readout",
+    "NUL question text": "Store.record_questions",
+    "NUL claim quote": "Store.record_claims",
+    "NUL readout section": "Store.save_readout",
+    "not-serialisable readout outcomes": "Store.save_readout",
+    "not-serialisable readout roadmap": "Store.save_readout",
+    "not-serialisable readout roi": "Store.save_readout",
     "claim document outside the engagement": "Store.record_claims",
     "path outside the root": "SourceLibrary.read",
     "absolute path": "SourceLibrary.read",
@@ -224,6 +325,237 @@ def test_every_member_that_takes_input_is_swept() -> None:
         f"{sorted(uncovered)}. Add a case to _refusals/_COVERED, or list it in "
         "_NOTHING_TO_LEAK with the reason it has no caller value to echo."
     )
+
+
+#: Every helper that builds a refusal message from a `field` name, by module and function. The
+#: guard below reads the source and fails if this list and the code disagree, so a new helper
+#: cannot be added without a sweep case -- which is how these five went unswept (issue #65).
+_FIELD_HELPERS = {
+    "workbench/core/store.py": {"_json_section", "_text"},
+    "workbench/coordinator/schemas.py": {"_clean_text"},
+    "workbench/readout/schemas.py": {"_clean"},
+    "workbench/readout/render.py": {"_list", "_mapping"},
+}
+
+
+def test_every_field_named_helper_is_swept() -> None:
+    """The `field` parameter is the tell, so it is what the guard looks for.
+
+    A helper that takes a schema-derived `field` name exists precisely to build a message
+    without the value. Finding them by reading the source means the next one is caught by
+    this test rather than by a reviewer noticing.
+    """
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    found: dict[str, set[str]] = {}
+    # EVERY module under `workbench/`, not just the ones already listed. Iterating the
+    # declared keys would make this a list that agrees with itself: a third schema module
+    # with its own `_clean` -- the way this would actually happen -- would be invisible.
+    for path in sorted((root / "workbench").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        named = set()
+        for node in ast.walk(tree):
+            # `AsyncFunctionDef` is not a subclass of `FunctionDef`, so both are named. A
+            # tool's `run` is `async def`, and this repo's helpers could be.
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            args = node.args
+            params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            if any(param.arg == "field" for param in params):
+                named.add(node.name)
+        if named:
+            found[path.relative_to(root).as_posix()] = named
+    assert found == _FIELD_HELPERS, (
+        "the field-named helpers have changed. Add a case to the sweep for each new one "
+        f"(or remove it here if it is gone): {found}"
+    )
+
+
+def test_no_model_facing_validator_echoes_the_model_s_text(fixture: Fixture) -> None:
+    """The three submit tools, poisoned where a model's own text goes.
+
+    This is the place the rule matters most and the one the first sweep cannot reach: these
+    validators are where model output is checked, and their message travels back to the model
+    inside the tool result it reads next. Each of these survived being mutated to interpolate
+    its value, because nothing asserted on it (issue #65).
+    """
+    import asyncio
+
+    from agent_container.core.tool import AnyTool, ToolContext
+    from pydantic import JsonValue
+
+    from workbench.coordinator.tools import SubmitAnswerTool, SubmitPlanTool
+    from workbench.readout.agent import SubmitReadoutTool
+
+    refs = fixture.store.index_sources(
+        fixture.store.load_principal("analyst-rao", Role.ANALYST), ACME, fixture.acme_library
+    )
+    doc_id = refs[0].doc_id
+    # The NUL branch, not the blank one. Both helpers also refuse blank text, but a value
+    # that strips to nothing has nothing to leak -- there is no case to write for it.
+    poisoned = f"{MARKER}\x00"
+    cases: list[tuple[str, AnyTool, dict[str, JsonValue]]] = [
+        (
+            "a planned question's text",
+            SubmitPlanTool(),
+            {
+                "questions": [
+                    {
+                        "text": poisoned,
+                        "specialist": "process",
+                        "doc_ids": [doc_id],
+                        "rationale": "r",
+                    }
+                ],
+                "strategy_note": "n",
+            },
+        ),
+        (
+            "a finding's text",
+            SubmitAnswerTool(),
+            {
+                "findings": [
+                    {
+                        "claim": poisoned,
+                        "doc_id": doc_id,
+                        "quote": ACME_QUOTE,
+                        "confidence": 0.5,
+                        "uncertainty": "",
+                    }
+                ],
+                "insufficient_evidence": False,
+                "unread": [],
+            },
+        ),
+        (
+            "a readout dimension",
+            SubmitReadoutTool(),
+            {
+                "maturity": [{"dimension": poisoned, "level": 1, "claim_ids": []}],
+                "outcomes": [],
+                "roi": None,
+                "roadmap": [],
+                "coverage": {"questions_total": 1, "answered": 1, "failed": 0, "gaps": []},
+            },
+        ),
+    ]
+    for label, tool, payload in cases:
+        result = asyncio.run(tool.invoke(payload, ToolContext(run_id="r", turn=1, tool_use_id="t")))
+        assert result.is_error is True, f"{label} was accepted"
+        assert MARKER not in result.content, f"{label} leaked the model's text: {result.content}"
+        # The refusal must still SAY which field, or it is unactionable and the assertion
+        # above would pass on an empty message.
+        assert "NUL" in result.content, f"{label} did not name the reason: {result.content}"
+
+
+def test_no_render_shape_refusal_echoes_the_recorded_value(fixture: Fixture) -> None:
+    """`render.py`'s two shape checks: `InvalidInput`, but outside the first sweep's owners.
+
+    A stored section of the wrong shape is a corrupt or hand-edited row, and the refusal is
+    rendered where an operator reads it. Both survived being mutated to echo the value.
+
+    **Each case asserts which function raised it**, which is the lesson of two mistakes made
+    writing this test. First the base used `coverage: {}`, which `_coverage_lines` refuses
+    for want of a `gaps` list, so every case died on coverage and both mutations survived.
+    Then the `readout.outcomes` case was added to close a field-gated leak and raised from
+    `_conflict_items` instead -- an inline refusal with the same wording, one frame earlier --
+    so it too passed while the leak lived. Both were invisible because the assertions held
+    for the wrong reason. Naming the expected frame is what makes a case honest here, and it
+    is cheap.
+    """
+    import traceback
+
+    from workbench.core.store import Readout
+    from workbench.readout.render import render_readout
+
+    def readout(**sections: object) -> Readout:
+        # A base that renders cleanly, so each case fails on the section it poisons and not
+        # on an invalid base. `coverage: {}` is NOT clean: `_coverage_lines` requires a
+        # `gaps` list and refuses without one.
+        base: dict[str, object] = {
+            "maturity": [],
+            "outcomes": [],
+            "roi": None,
+            "roadmap": [],
+            "coverage": {"questions_total": 1, "answered": 1, "failed": 0, "gaps": []},
+        }
+        base.update(sections)
+        return Readout(
+            engagement_id=ACME,
+            id="r-1",
+            state="draft",
+            finalised_by=None,
+            **base,
+        )
+
+    # Proof that the base is clean: without a poisoned section it renders, so a case that
+    # raises below raises for its own reason.
+    assert "coverage: 1 question(s)" in render_readout(client="Acme", readout=readout())
+    cases = [
+        # A mapping where a list belongs, and a list where a mapping belongs, with the
+        # function each one must come from. `readout.outcomes` is guarded by
+        # `_conflict_items` before `_list` ever sees it, so that is the frame named for it;
+        # `_list`'s own outcomes call site is unreachable through `render_readout` and is
+        # swept directly by the test below instead.
+        ("maturity not a list", readout(maturity={"dimension": MARKER}), "_list"),
+        ("roadmap not a list", readout(roadmap={"phase": MARKER}), "_list"),
+        ("coverage not a mapping", readout(coverage=[MARKER]), "_mapping"),
+        ("roi not a mapping", readout(roi=[MARKER]), "_mapping"),
+        ("outcomes not a list", readout(outcomes={"outcome": MARKER}), "_conflict_items"),
+    ]
+    for label, row, expected_frame in cases:
+        with pytest.raises(WorkbenchError) as refusal:
+            render_readout(client="Acme", readout=row)
+        message = str(refusal.value)
+        assert MARKER not in message, f"{label} leaked the recorded value: {message}"
+        assert "recorded shape" in message, f"{label} did not name the reason: {message}"
+        frame = traceback.extract_tb(refusal.tb)[-1].name
+        assert frame == expected_frame, (
+            f"{label} raised from {frame}, not {expected_frame}: the case no longer covers "
+            "what it says it covers"
+        )
+
+
+def test_no_shape_helper_leaks_for_any_field_it_is_called_with(fixture: Fixture) -> None:
+    """Every `(helper, field)` pair in `render.py`, read from the source and poisoned.
+
+    The end-to-end test above can only reach the call sites `render_readout` actually
+    reaches, and `_list(outcomes, ...)` is pre-guarded by `_conflict_items`, so a leak gated
+    on `field.startswith("readout.outcomes")` inside `_list` is invisible from there (found
+    in review, after a case written to catch it did not). Scraping the call sites closes
+    every pair, reachable or not, and picks up a new field name without anyone adding a case.
+    """
+    import ast
+
+    from workbench.readout import render as render_mod
+
+    source = Path(render_mod.__file__).read_text(encoding="utf-8")
+    sites: set[tuple[str, str]] = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id not in {"_list", "_mapping"} or len(node.args) < 2:
+            continue
+        field = node.args[1]
+        assert isinstance(field, ast.Constant) and isinstance(field.value, str), (
+            f"{node.func.id} is called with a non-literal field name at line {node.lineno}; "
+            "this sweep can only poison a literal"
+        )
+        sites.add((node.func.id, field.value))
+    # The five call sites as they stand: three `_list` fields and two `_mapping` fields. The
+    # count is asserted so an accidentally-emptied scrape is not a passing sweep.
+    assert len(sites) == 5, f"expected five shape call sites, found {sorted(sites)}"
+
+    helpers = {"_list": render_mod._list, "_mapping": render_mod._mapping}
+    # The wrong type for each: a dict where a list belongs, and a list where a mapping does.
+    wrong: dict[str, object] = {"_list": {"poisoned": MARKER}, "_mapping": [MARKER]}
+    for helper, field_name in sorted(sites):
+        with pytest.raises(WorkbenchError) as refusal:
+            helpers[helper](wrong[helper], field_name)
+        message = str(refusal.value)
+        assert MARKER not in message, f"{helper}({field_name}) leaked its value: {message}"
+        assert field_name in message, f"{helper}({field_name}) does not name it: {message}"
 
 
 def test_an_access_refusal_names_no_engagement(analyst: Principal) -> None:
