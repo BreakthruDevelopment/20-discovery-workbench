@@ -412,7 +412,12 @@ def test_both_finalisation_callers_go_through_the_one_renderer() -> None:
     `cli/readout.py`. A test that only checks the renderer would stay green if a later change
     inlined the f-strings back into either caller, which is exactly how the first copy drifted.
     `co_names` is read off the compiled function, so unlike a grep of the source it cannot be
-    satisfied by a mention in a comment or a docstring.
+    satisfied by a mention in a comment or a docstring -- not even by the module-level import,
+    which is a different code object.
+
+    It is deliberately brittle in one direction: it also fails a *correct* refactor that routes
+    either caller through an intermediate helper. That is the intended trade -- the failure is
+    loud, the fix is to name the new helper here, and the alternative is a rule held by a comment.
     """
     from workbench.cli.demo import _print_final
     from workbench.cli.readout import run_finalise

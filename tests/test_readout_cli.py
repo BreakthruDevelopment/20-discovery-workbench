@@ -247,9 +247,17 @@ def test_finalise_refuses_the_gap_unless_it_is_accepted(
         ["finalise", ACME, *_who("lead-parrott", "lead"), "--accept-gaps"], capsys
     )
     assert code == 0, accepted
-    assert "state: final" in accepted
-    assert "finalised_by: lead-parrott" in accepted
-    assert "accept_gaps: true" in accepted
+    # The whole block, not three `in` checks: `render_finalisation` owns these four lines and
+    # `test_readout_render.py` pins what it returns, but neither notices a *fifth* line printed
+    # beside the renderer call -- a later slice adding `print(f"readout: {readout.id}")` to
+    # `run_finalise` would have left every `in` assertion green. Compared as the tail of the
+    # output so the refusal lines above it stay out of it.
+    assert accepted.splitlines()[-4:] == [
+        f"engagement: {ACME}",
+        "state: final",
+        "finalised_by: lead-parrott",
+        "accept_gaps: true",
+    ]
 
     code, again = _run(["finalise", ACME, *_who("lead-parrott", "lead"), "--accept-gaps"], capsys)
     assert code == 1
