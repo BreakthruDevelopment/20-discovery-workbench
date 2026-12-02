@@ -249,6 +249,15 @@ def test_the_unguarded_set_is_exactly_the_allowed_table() -> None:
 
     Duplicates are kept (a sorted list, not a set) so a second interpolation that happens to
     unparse identically to an excused one, in the same function, is not silently covered by its row.
+    **That duplicate-keeping is load-bearing, not tidiness**: the #76 review measured that a leak
+    inside a lambda, a comprehension, a nested `def` shadowing the outer name, or a same-named
+    method on another class all resolve to a key *identical* to the `ALLOWED` row, and this
+    equality is the only thing that catches them. Relaxed to containment, four leak paths re-open.
+
+    The residual, recorded because keying on text cannot close it: if one diff both deletes an
+    excused site and adds a different one in the same file, with the same enclosing-function name
+    and an identical unparse, the row excuses a site its reason does not describe. That needs four
+    things to coincide in one diff, where round one needed only the same file.
     """
     live = sorted(key for key, _, _ in _scan_repo().unguarded)
     assert live == sorted(ALLOWED)
@@ -307,9 +316,16 @@ def test_the_sweep_actually_reads_the_repo() -> None:
     names = {path.relative_to(ROOT).as_posix() for path in targets}
     assert {"workbench/cli/discover.py", "workbench/readout/render.py"} <= names
 
-    # 22 at the time of writing. A floor, not an equality, so adding a guarded print is not a test
+    # 21 at the time of writing. A floor, not an equality, so adding a guarded print is not a test
     # failure -- but losing most of them, or losing the walk, is.
     assert _scan_repo().guarded >= 15, _scan_repo().guarded
+
+    # And a floor on the field set, which was the last way left to make this module green while
+    # sweeping almost nothing: `_string_fields()` narrowed to the six names the four ALLOWED rows
+    # and the guarded floor happen to need left all 22 tests passing, with `reason`,
+    # `strategy_note`, `rationale`, `brief`, `client` and `sponsor_principal` silently no longer
+    # swept. 19 fields across the twelve models today. Found by the review of #76.
+    assert len(_string_fields()) >= 15, sorted(_string_fields())
 
 
 def test_f_strings_are_the_only_interpolation_idiom() -> None:
@@ -456,8 +472,8 @@ def test_guards_are_exactly_the_real_guards() -> None:
 
     Measured: widening `GUARDS` to include `str`, `len` and `repr` left every other test in this
     module green. A guard set is only meaningful if something holds what may be in it, so the set
-    is pinned to three names and each is resolved to a callable -- a rename in `readout/text.py`
-    fails here instead of silently emptying the sweep.
+    is pinned to its four names, each resolved to a callable and each shown to strip -- a rename in
+    `readout/text.py` fails here instead of silently emptying the sweep.
     """
     from workbench.cli import discover as discover_module
     from workbench.cli import http as http_module

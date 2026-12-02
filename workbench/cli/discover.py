@@ -155,5 +155,14 @@ def _report(result: DiscoveryRun) -> None:
             # today (the keys are `question.doc_ids` or the `OFF_MANIFEST` constant, the values
             # code-built or an `exc.code`), but that is a rule held in another module, which is
             # the shape #71 was about.
-            print(f"      unread {safe_token(doc_id)}: {_one_line(reason, limit=300)}")
+            #
+            # `_one_line`, not `safe_token`, for the key, on two measurements from the #76
+            # review. `safe_token`'s 64-character default truncates a legal `doc_id`: `DocId`
+            # allows 256 and the longest this app prints today is 62, so two characters of
+            # headroom -- and the first thing cut is the 8-hex digest `core/sources.py` says
+            # restores injectivity, cut silently with no ellipsis. And `safe_token` strips
+            # whitespace, so the `OFF_MANIFEST` key renders as
+            # "(adocumentoutsidethisquestion)". `DOC_ID_PATTERN` already refuses every
+            # line-forging character, so stripping whitespace here was never the point.
+            print(f"      unread {_one_line(doc_id, limit=256)}: {_one_line(reason, limit=300)}")
     print(f"strategy: {_one_line(result.strategy_note)}")
