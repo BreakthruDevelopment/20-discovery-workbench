@@ -343,6 +343,7 @@ def test_a_stored_specialist_cannot_forge_a_line_or_carry_a_control_character(
 
     from workbench.cli.discover import _report
     from workbench.coordinator.coordinator import DiscoveryRun, SubagentOutcome
+    from workbench.readout.text import safe_token
 
     failed = SubagentOutcome(
         question_id="q-1",
@@ -376,7 +377,18 @@ def test_a_stored_specialist_cannot_forge_a_line_or_carry_a_control_character(
     gap = next(line for line in out.splitlines() if line.startswith("  GAP"))
     assert gap.startswith("  GAP  q1 (process")
     assert gap.endswith("): business, retryable=false")
-    assert "q2 (process" in out
+    # Pinned the way the GAP line above is, not as a bare substring: `"q2 (process" in out` was
+    # satisfied by any line anywhere containing those characters, and the guard it was meant to
+    # carry for the ok-outcome site was in fact carried by the control-character assertions next
+    # to it. The ok line is now located and checked on its own terms.
+    ok_line = next(line for line in out.splitlines() if line.lstrip().startswith("q2 ("))
+    # The whole line, not a paren-parse: this line legitimately ends `turn(s)` and the forged
+    # specialist itself contains `)`, so there is no bracket to split on. Comparing the line
+    # against the guarded rendering pins both halves at once -- drop the `safe_token` call and the
+    # left side gains the forged tail while the right side does not.
+    expected = safe_token(specialist)
+    assert ok_line == f"  q2 ({expected}): 0 recorded of 0 offered, 3 turn(s)"
+    assert expected == "".join(expected.split()) != ""
     assert out.rstrip().splitlines()[-1] == "strategy: plan"
     # The `isspace()` half of `safe_token`, which none of the assertions above reach: a guard that
     # stripped only non-printables would leave the carriage return's forged tail legible *inside*
@@ -390,3 +402,58 @@ def test_a_stored_specialist_cannot_forge_a_line_or_carry_a_control_character(
     # of this output or for a line of its own.
     rendered = gap.split("(", 1)[1].rsplit(")", 1)[0]
     assert rendered == "".join(rendered.split())
+
+
+@pytest.mark.parametrize(
+    "engagement_id",
+    [
+        "acme-p2p\r engagement: not-this-one",
+        "acme-p2p\x1b[2J\x1b[H",
+    ],
+    ids=["carriage-return-and-forged-engagement-line", "terminal-escape"],
+)
+def test_the_engagement_id_cannot_forge_a_line_or_carry_a_control_character(
+    engagement_id: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`DiscoveryRun.engagement_id` is the id the operator named, read back off the row, and it is
+    the **first line of the coverage block** -- the one piece of output this app exists to make
+    unburiable. It had the weakest guard of the five sites that print it: none.
+
+    `engagement.id` also carries no SQL CHECK (`workbench/core/schema.sql`), where
+    `question.specialist` carries one over four literals, so the stored value is constrained only
+    by what wrote it. Same argument as #71's about the specialist, applied to a looser value.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun
+
+    run = DiscoveryRun(
+        engagement_id=engagement_id,
+        strategy_note="plan",
+        questions=(),
+        outcomes=(),
+        claims=(),
+        dropped=(),
+        replanned=False,
+        source_documents=(),
+    )
+    _report(run)
+    out = capsys.readouterr().out
+
+    # Exactly one `engagement:` line, and it is the first: a second one would be indistinguishable
+    # from the one this function wrote, and `coverage:` is printed directly below it.
+    lines = out.splitlines()
+    assert [n for n, line in enumerate(lines) if line.startswith("engagement:")] == [0]
+    assert lines[1].startswith("coverage:")
+    assert [c for c in out if c != "\n" and not c.isprintable()] == []
+    assert "\r" not in out
+    assert out.count("\n") == len(lines)
+    # The `isspace()` half of the guard, which the assertions above do not reach: stripping only
+    # non-printables leaves `engagement: acme-p2p engagement: not-this-one` -- one line, no control
+    # characters, the forged tail legible inline. So the property pinned is that what is rendered is
+    # a single token, one run of non-space characters, which cannot pass for a line of its own.
+    # Non-empty as well: `safe_token` returns "" for an all-whitespace input, and an empty render
+    # would satisfy every whitespace assertion above while naming no engagement at all (#72).
+    rendered = lines[0].split("engagement: ", 1)[1]
+    assert rendered == "".join(rendered.split())
+    assert rendered != ""
+    assert rendered.startswith("acme-p2p")

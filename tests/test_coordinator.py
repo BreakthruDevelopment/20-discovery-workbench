@@ -342,6 +342,12 @@ def test_a_specialist_outside_the_closed_set_fails_only_its_own_question(
     # `repr` of a `sqlite3.Row` is opaque (`<sqlite3.Row object at 0x...>`), so sweeping it would
     # be an assertion that cannot fail. The rows are compared as tuples, which do carry their
     # values.
+    # Belt-and-braces, not coverage: the comparison a few lines above compares three of the four
+    # columns this SELECT names (`state` is the filter) for the failed row, and each is CHECK-pinned
+    # in `schema.sql` while `question_id` comes from the pack rather than the model, so this
+    # sweep cannot fail while that comparison passes. Kept because it is nearly free and would
+    # catch a column added later that the comparison above does not yet name -- but a later reader
+    # should not count it as the thing holding the no-echo rule.
     assert bad not in repr([tuple(r) for r in rows])
     assert bad not in repr(replace(first, specialist="")) + repr(result.claims)
 

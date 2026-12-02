@@ -34,6 +34,29 @@ def render_readout(*, client: str, readout: Readout) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_finalisation(*, readout: Readout, accepted: bool) -> str:
+    """The four lines `wb finalise` prints, and the same four `wb demo` prints at its close.
+
+    One renderer, two callers, no copy -- the shape `require_live` already has in this app. There
+    were two copies of these lines until #73: `cli/demo.py` put all three stored values through
+    `safe_token` and `cli/readout.py` printed them raw, which is #71's finding ("the two halves of
+    one guard cannot disagree about what is dangerous") in its purest form -- the same four lines,
+    written twice, guarded once. Re-guarding the second copy by hand would have left the next
+    reader two copies to keep in step. There is now one.
+
+    `engagement.id` is the value with the weakest constraint behind it: `core/schema.sql` carries
+    no CHECK on it, where `question.specialist` carries one over four literals. And it is printed
+    first, immediately above the coverage block that this whole app exists to make unburiable.
+    """
+    lines = [
+        f"engagement: {safe_token(readout.engagement_id, limit=128)}",
+        f"state: {safe_token(readout.state, limit=16)}",
+        f"finalised_by: {safe_token(readout.finalised_by or '', limit=128)}",
+        f"accept_gaps: {str(accepted).lower()}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def render_trace(
     *,
     claim: Claim,
