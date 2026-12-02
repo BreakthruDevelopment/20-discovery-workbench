@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
 from agent_container.core.budget import Budget
-from agent_container.core.loop import MAX_USER_MESSAGE_CHARS
+from agent_container.core.loop import MAX_USER_MESSAGE_CHARS, EndReason
 from agent_container.core.messages import ModelRequest, ModelResponse
 from agent_container.core.provider import ModelProvider
 from agent_container.core.tool import ErrorCategory, ToolContext
@@ -32,6 +34,7 @@ from workbench.coordinator.coordinator import (
     DiscoveryCoordinator,
     DiscoveryRun,
     PlanRefused,
+    SubagentOutcome,
 )
 from workbench.coordinator.prompts import PLAN_SYSTEM
 from workbench.coordinator.providers import ReplaySource
@@ -47,7 +50,7 @@ from workbench.coordinator.tools import ReadDocumentTool, SubmitAnswerTool, Subm
 from workbench.core.errors import InvalidInput, NotFound
 from workbench.core.principals import Principal
 from workbench.core.sources import SourceLibrary
-from workbench.core.store import SPECIALISTS, Store
+from workbench.core.store import SPECIALISTS, NewQuestion, Question, Store
 
 
 def _run(pack: Pack, principal: Principal, engagement_id: str = ACME) -> DiscoveryRun:
@@ -223,6 +226,124 @@ def test_a_document_that_left_the_index_fails_its_whole_question(
     # And it is a named gap, so `wb readout` reports it and `wb finalise` refuses.
     (question,) = result.questions
     assert pack.store.failed_run_question_ids(pack_analyst, ACME) == (question.id,)
+
+
+def test_a_specialist_outside_the_closed_set_fails_only_its_own_question(
+    pack: Pack, pack_analyst: Principal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store hands the coordinator text; `run_one` turns it into `Specialist` (issue #68).
+
+    The branch is unreachable through the normal path -- `record_questions` validates against
+    `SPECIALISTS`, and a test pins that set against the enum -- so the row is corrupted the way
+    it would really happen: by SQL, after the plan was recorded and before the fan-out reads it.
+    The conversion must fail that one question as a `subagent_run` row, leave the other question
+    answered, and never echo the stored value.
+    """
+    bad = "zzmarkerzz-not-a-specialist"
+    source = recording_source(
+        plan_payload={
+            "questions": [
+                {
+                    "text": "how does receiving work?",
+                    "specialist": "process",
+                    "doc_ids": [RECEIVING],
+                    "rationale": "because",
+                },
+                {
+                    "text": "how is matching done?",
+                    "specialist": "process",
+                    "doc_ids": [CLERK],
+                    "rationale": "because",
+                },
+            ],
+            "strategy_note": "a note",
+        },
+        specialists={
+            "2": answering_specialist(
+                [CLERK],
+                answer([finding(claim="matching is manual", doc_id=CLERK, quote=MATCHING)]),
+            ),
+        },
+    )
+    record = pack.store.record_questions
+    connection = pack.store._connection
+
+    def record_then_corrupt(
+        principal: Principal, engagement_id: str, kept: Iterable[NewQuestion]
+    ) -> tuple[Question, ...]:
+        recorded = record(principal, engagement_id, kept)
+        # The table's CHECK refuses the value, which is the point of the test's premise: the
+        # row can only hold it if something wrote around the constraint (an older schema, a
+        # hand edit). So the constraint is switched off for this one statement.
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        try:
+            connection.execute(
+                "UPDATE question SET specialist = ? WHERE id = ?", (bad, recorded[0].id)
+            )
+        finally:
+            connection.execute("PRAGMA ignore_check_constraints = OFF")
+        return pack.store.questions(principal, engagement_id)
+
+    monkeypatch.setattr(pack.store, "record_questions", record_then_corrupt)
+    coordinator = pack.coordinator(source)
+    errors: list[BaseException] = []
+    record_failure = coordinator._record_failure
+
+    def spy(
+        principal: Principal,
+        engagement_id: str,
+        question: Question,
+        error: BaseException,
+        turns: int,
+        tokens: int,
+        *,
+        unread: Mapping[str, str] | None = None,
+        end_reason: EndReason | None = None,
+    ) -> SubagentOutcome:
+        errors.append(error)
+        return record_failure(
+            principal,
+            engagement_id,
+            question,
+            error,
+            turns,
+            tokens,
+            unread=unread,
+            end_reason=end_reason,
+        )
+
+    monkeypatch.setattr(coordinator, "_record_failure", spy)
+    result = asyncio.run(coordinator.discover(pack_analyst, ACME, budget=_budget()))
+
+    first, second = result.outcomes
+    assert first.state == "failed"
+    assert first.error_category is ErrorCategory.VALIDATION
+    assert first.is_retryable is False
+    assert second.state == "ok"
+    assert second.findings_recorded == 1
+    # The failed question is a row and a named gap, not a silent absence.
+    rows = pack.store._connection.execute(
+        "SELECT question_id, state, error_category, is_retryable FROM subagent_run"
+    ).fetchall()
+    assert len(rows) == 2
+    failed = [r for r in rows if r["state"] == "failed"]
+    assert [(r["question_id"], r["error_category"], r["is_retryable"]) for r in failed] == [
+        (first.question_id, "validation", 0)
+    ]
+    assert pack.store.failed_run_question_ids(pack_analyst, ACME) == (first.question_id,)
+    # The refusal is a `WorkbenchError` built from fixed text.
+    (error,) = errors
+    assert isinstance(error, InvalidInput)
+    assert bad not in str(error)
+    assert "closed set" in str(error)
+    # And the value is nowhere a message could carry it: not the recorded run rows, not the
+    # outcome's other fields, not the claims. (`outcome.specialist` and the question row are
+    # the stored data itself, which is what the store holds and not a message about it.)
+    # `repr` of a `sqlite3.Row` is opaque (`<sqlite3.Row object at 0x...>`), so sweeping it would
+    # be an assertion that cannot fail. The rows are compared as tuples, which do carry their
+    # values.
+    assert bad not in repr([tuple(r) for r in rows])
+    assert bad not in repr(replace(first, specialist="")) + repr(result.claims)
 
 
 def test_every_question_and_run_is_recorded(pack: Pack, pack_analyst: Principal) -> None:
@@ -1322,7 +1443,10 @@ def test_every_prompt_that_receives_untrusted_text_carries_the_data_rule() -> No
 
     assert DATA_NOT_INSTRUCTIONS in PLAN_SYSTEM
     assert SPECIALISTS, "an empty specialist set would make the loop below vacuous"
-    for specialist in sorted(SPECIALISTS):
+    for name in sorted(SPECIALISTS):
+        # `SPECIALISTS` drives the loop so the store's set stays the source of truth; the
+        # conversion is what types the call (and fails here if the two sets ever disagree).
+        specialist = Specialist(name)
         rendered = answer_system(specialist)
         assert DATA_NOT_INSTRUCTIONS in rendered
         # Rendered per specialist, checked INSIDE the loop: hardcoding the substitution to
@@ -1332,7 +1456,7 @@ def test_every_prompt_that_receives_untrusted_text_carries_the_data_rule() -> No
         # Anchored on the whole opening clause. `f"{specialist} specialist"` alone is
         # latently satisfiable by the prompt's own "what any other specialist found", so a
         # future specialist named `other` would pass it with the substitution broken.
-        assert f"You are a {specialist} specialist" in rendered
+        assert f"You are a {specialist.value} specialist" in rendered
 
 
 def test_a_second_plan_is_refused_for_one_run() -> None:

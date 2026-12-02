@@ -51,7 +51,7 @@ from workbench.core.store import Claim, NewClaim, NewQuestion, Question, Store
 
 from .agents import PlanAgent, SpecialistAgent
 from .providers import ProviderSource
-from .schemas import Answer, Finding, Plan
+from .schemas import Answer, Finding, Plan, Specialist
 from .tools import ReadDocumentTool, SubmitAnswerTool, SubmitPlanTool
 
 
@@ -325,6 +325,28 @@ class DiscoveryCoordinator:
         ) -> _Attempt:
             if missing is not None:
                 return _Attempt(question, None, None, InvalidInput(missing))
+            # The one place a specialist read back from the store becomes the coordinator's enum.
+            # `Question.specialist` is `str` because core must not depend on this package's
+            # `Specialist`, and `record_questions` validates against `SPECIALISTS` on the way in,
+            # so a value outside the set means the row was changed underneath us. That is this
+            # question's failure, as a row: returned here, inside `run_one`, so the recording loop
+            # gives it a `subagent_run` like any other failed attempt -- not raised in the
+            # `prepared` loop, which would leave every question of the run unrecorded.
+            #
+            # The *message* is fixed text, so the refusal itself never echoes the offending value.
+            # The value does still travel as data -- the `question` row it came from, and
+            # `SubagentOutcome.specialist`, which `wb discover` prints on the GAP line -- because
+            # that is what the store holds, not a message about it. Read the claim as being about
+            # this refusal, not about the column.
+            try:
+                specialist = Specialist(question.specialist)
+            except ValueError:
+                return _Attempt(
+                    question,
+                    None,
+                    None,
+                    InvalidInput("a question names a specialist outside the closed set"),
+                )
             # A source library **per subagent**, not the run's shared one. `SourceLibrary.read`
             # charges its own per-run byte cap for everything it serves, and this tool then trims
             # that down to the document's share of the per-answer budget -- so on a shared library
@@ -360,7 +382,7 @@ class DiscoveryCoordinator:
                 # of a second run would fail for want of an entry. The provider for subagent *n*
                 # of this plan is the recording's subagent *n*.
                 self._source.specialist_provider(position),
-                specialist=question.specialist,
+                specialist=specialist,
                 reader=reader,
                 submit=submit,
             )
