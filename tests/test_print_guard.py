@@ -339,3 +339,59 @@ def test_every_allowance_carries_a_reason(key: tuple[str, str]) -> None:
     # Each row has to read on its own. A bare "as above" is how a table of reasons becomes a table
     # of pointers, and the row a later reader lands on is whichever one the sweep names.
     assert not reason.strip().lower().startswith("as "), (key, reason)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("safe_token(readout.engagement_id, limit=128)", True),
+        ("one_line(claim.text, limit=600)", True),
+        ("_one_line(result.strategy_note)", True),
+        ("readout.engagement_id", False),
+        # `str()` of a `str` does nothing, and `.upper()` keeps every newline and escape: both are
+        # calls, so a `_is_guarded` that merely asked "is this a call?" would pass them.
+        ("str(claim.text)", False),
+        ("claim.text.upper()", False),
+        ("repr(claim.quote)", False),
+        ("len(claim.text)", False),
+        # The guard has to be the outermost call. Here the printed value is a concatenation, and
+        # only half of it went through a guard.
+        ("claim.text + safe_token(claim.id)", False),
+        ('f"{claim.text}" if claim.verified else safe_token(claim.id)', False),
+    ],
+)
+def test_is_guarded_discriminates(expression: str, expected: bool) -> None:
+    """`_is_guarded` is the sweep's whole judgement, so it is pinned rather than trusted.
+
+    Measured while writing this file: with `_is_guarded` weakened to `isinstance(node, ast.Call)`
+    the entire module still passed, because no site in the repo today interpolates a model field
+    inside a non-guard call. The sweep was therefore correct by accident, and a later
+    `f"{str(claim.text)}"` would have satisfied it. That is the same failure mode as the four
+    checks-that-could-not-fail this project has already found, one level up: the check worked, but
+    nothing held the check's own definition of passing.
+    """
+    assert _is_guarded(ast.parse(expression, mode="eval").body) is expected
+
+
+def test_guards_are_exactly_the_real_guards() -> None:
+    """`GUARDS` names real functions, and only them.
+
+    Measured: widening `GUARDS` to include `str`, `len` and `repr` left every other test in this
+    module green. A guard set is only meaningful if something holds what may be in it, so the set
+    is pinned to three names and each is resolved to a callable -- a rename in `readout/text.py`
+    fails here instead of silently emptying the sweep.
+    """
+    from workbench.cli import discover as discover_module
+    from workbench.readout import text as text_module
+
+    assert frozenset({"safe_token", "one_line", "_one_line"}) == GUARDS
+    assert callable(text_module.safe_token)
+    assert callable(text_module.one_line)
+    assert callable(discover_module._one_line)
+    # And each really does strip: a "guard" that returned its input unchanged would make the whole
+    # sweep decorative. One newline and one escape through each.
+    hostile = "a\r\x1b[2Jb"
+    for guard in (text_module.safe_token, text_module.one_line, discover_module._one_line):
+        cleaned = guard(hostile)
+        assert "\r" not in cleaned and "\x1b" not in cleaned, guard.__name__
+        assert "\n" not in cleaned, guard.__name__
