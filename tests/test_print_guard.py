@@ -1,0 +1,497 @@
+"""Stored and model-derived strings reach output through a guard, enforced rather than reviewed.
+
+#71, #72 and #73 were one shape found three times: a value printed at several sites, guarded at
+some and not others, with nothing enumerating the sites. Each was caught by a human reading a
+diff. This module is the check that was missing -- a sweep over the f-strings in the modules that
+build output, asserting that every interpolation of a string field of a store or coordinator model
+is wrapped in `safe_token` or `one_line`.
+
+**Why a static sweep and not a rule in `AGENTS.md`.** A rule in a document is held by whoever
+remembers to read it, and this project's own record is that those drift: that is what #71 and #73
+*are*. `tests/test_image.py` is the precedent for the shape -- a static check over source, with a
+comment-stripping step added once the #30 review found the first version could be passed by
+commenting the thing out.
+
+**What it cannot see**, stated so a reader does not over-trust it:
+
+- **A value laundered through a local.** `category = outcome.error_category.value` and then
+  `f"{category}"` interpolates a `Name`, not an `Attribute`, so the sweep does not reach it.
+  `cli/discover.py` does exactly this, legitimately (an enum's `.value` is a closed set).
+- **`sys.stderr`.** The sweep does not distinguish streams.
+- **A new model class.** `MODELS` is explicit, so a model added later contributes no field
+  names until it is listed here. That is the one piece of upkeep this check needs, and
+  `test_models_are_all_listed` below is what makes forgetting it fail.
+- **Non-f-string interpolation.** `test_f_strings_are_the_only_interpolation_idiom` holds the
+  assumption that makes the sweep complete.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import typing
+from pathlib import Path
+
+import pytest
+
+from workbench.coordinator.coordinator import DiscoveryRun, DroppedQuestion, SubagentOutcome
+from workbench.core.sources import SourceRef, SourceText
+from workbench.core.store import (
+    Claim,
+    Engagement,
+    NewClaim,
+    NewQuestion,
+    Question,
+    Readout,
+    SubagentRun,
+)
+
+#: The store, coordinator and source models whose string fields carry stored, document or
+#: model-authored text. Config is deliberately absent: its fields are environment settings, not
+#: data any model or document can reach.
+MODELS = (
+    Engagement,
+    Question,
+    SubagentRun,
+    Claim,
+    Readout,
+    NewQuestion,
+    NewClaim,
+    DroppedQuestion,
+    SubagentOutcome,
+    DiscoveryRun,
+    SourceRef,
+    SourceText,
+)
+
+#: The two guards in `readout/text.py`, plus the module-local ones: `cli/discover.py`'s
+#: `_one_line` and `cli/http.py`'s `_token`, which is that module's own identifier guard.
+#:
+#: Matching is **by name**, which is the sweep's sharpest limitation: a module-local function
+#: named `_one_line` that returned its input unchanged would be read as a guard.
+#: `test_guards_are_exactly_the_real_guards` closes that for the four real ones by resolving each
+#: and making it strip; it cannot close it for a shadow defined somewhere else.
+GUARDS = frozenset({"safe_token", "one_line", "_one_line", "_token"})
+
+#: Interpolations that are deliberately unguarded, each with the reason. Keyed by the module path
+#: and the expression as `ast.unparse` writes it, not by line number, so the table does not churn.
+#:
+#: **Adding a row here is the point.** It cannot be done without editing this file, so a new
+#: exception arrives as a test diff with a reason in it rather than as an unguarded print nobody
+#: notices. `test_every_allowance_is_still_used` fails if a row stops matching, so the table
+#: cannot quietly outlive the code it excuses.
+ALLOWED: dict[tuple[str, str, str], str] = {
+    (
+        "workbench/cli/coverage.py",
+        "render",
+        "item.id",
+    ): "`STATEMENTS` is a hand-written tuple of literals in this module: not store, document or "
+    "model data. `id` and `path` collide with model field names by coincidence. It also renders a "
+    "checked-in artifact rather than terminal output.",
+    (
+        "workbench/cli/coverage.py",
+        "render",
+        "item.path",
+    ): "`Statement.path` is a repository path written as a literal in `STATEMENTS`, in this "
+    "module. Same reason as `item.id`: a field-name collision, not model or store data.",
+    (
+        "workbench/readout/conflicts.py",
+        "_negated",
+        "claim.text",
+    ): "Not output: this f-string is tokenised by `_WORD.findall` to detect negation, and never "
+    "printed or returned. Guarding it would change the analysis -- `safe_token` and `one_line` "
+    "drop characters, which would alter which words are found.",
+    (
+        "workbench/readout/conflicts.py",
+        "_negated",
+        "claim.quote",
+    ): "The other half of the same `_negated` f-string as `claim.text`: tokenised, never printed, "
+    "and guarding it would change which words `_WORD.findall` returns.",
+}
+
+#: A bound, because #75 asked that the exceptions be "asserted to be rare". Four rows across two
+#: sites today. A table that grows without anyone noticing is the document-held rule this check
+#: replaced, so raising this number is a deliberate act with a diff.
+ALLOWED_MAX = 6
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _targets() -> list[Path]:
+    """The modules that build output: the CLI surface and the readout renderers."""
+    return sorted(ROOT.glob("workbench/cli/*.py")) + sorted(ROOT.glob("workbench/readout/*.py"))
+
+
+def _string_fields() -> frozenset[str]:
+    """Every `str` or `str | None` field name across `MODELS`, read off the dataclasses.
+
+    Read rather than listed, so a field added to a model is covered the day it is added and a
+    field retyped away from `str` stops being swept without anyone editing this file.
+    """
+    names: set[str] = set()
+    for cls in MODELS:
+        hints = typing.get_type_hints(cls)
+        for field in dataclasses.fields(cls):
+            if hints.get(field.name) in (str, str | None):
+                names.add(field.name)
+    return frozenset(names)
+
+
+def _is_guarded(node: ast.expr) -> bool:
+    """True when the whole interpolated expression is a call to one of `GUARDS`.
+
+    The *whole* expression on purpose: `f"{safe_token(a)} {b.text}"` is two interpolations and the
+    second is judged on its own, and `f"{x.text + safe_token(y.id)}"` is not guarded -- the guard
+    has to be the outermost call, or it is guarding only part of what is printed.
+    """
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in GUARDS
+
+
+def _function_at(tree: ast.AST) -> dict[int, str]:
+    """Line number -> enclosing function name, for keying `ALLOWED` by function as well as file.
+
+    Innermost wins: a nested def overwrites its parent's lines, which is what the key should name.
+    """
+    spans: list[tuple[int, int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.end_lineno:
+            spans.append((node.lineno, node.end_lineno, node.name))
+    spans.sort(key=lambda span: span[1] - span[0], reverse=True)
+    lines: dict[int, str] = {}
+    for start, end, name in spans:
+        for line in range(start, end + 1):
+            lines[line] = name
+    return lines
+
+
+@dataclasses.dataclass(frozen=True)
+class Scan:
+    """What one pass over one module found. `unguarded` keys match `ALLOWED`."""
+
+    unguarded: tuple[tuple[tuple[str, str, str], int, tuple[str, ...]], ...]
+    guarded: int
+
+
+def _scan(source: str, relative: str) -> Scan:
+    """The sweep itself: **one** traversal, used by the sweep and by every test of the sweep.
+
+    This takes its source as an argument for one reason. The first version of this module had the
+    production walk in `_interpolations()` and a *second copy* of the same traversal inlined in
+    each test that was supposed to prove the sweep works -- so `_interpolations()` returning `[]`
+    left every one of those tests green, and the only failure was a complaint that the `ALLOWED`
+    rows no longer matched anything, whose own message said to delete them. Follow that advice and
+    the module goes green with nothing watching. Found by the review of #76, and it is the exact
+    defect class this file exists to catch, one level up.
+
+    So there is one traversal and the tests call it. A crippled walk now takes the guarded-site
+    floor and the `ALLOWED` equality down with it.
+    """
+    fields = _string_fields()
+    tree = ast.parse(source)
+    where = _function_at(tree)
+    unguarded: list[tuple[tuple[str, str, str], int, tuple[str, ...]]] = []
+    guarded = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        for part in node.values:
+            if not isinstance(part, ast.FormattedValue):
+                continue
+            matched = tuple(
+                sorted(
+                    {
+                        inner.attr
+                        for inner in ast.walk(part.value)
+                        if isinstance(inner, ast.Attribute) and inner.attr in fields
+                    }
+                )
+            )
+            if not matched:
+                continue
+            if _is_guarded(part.value):
+                guarded += 1
+                continue
+            key = (relative, where.get(part.value.lineno, "<module>"), ast.unparse(part.value))
+            unguarded.append((key, part.value.lineno, matched))
+    return Scan(unguarded=tuple(unguarded), guarded=guarded)
+
+
+def _scan_repo() -> Scan:
+    """`_scan` over every target, folded into one result."""
+    unguarded: list[tuple[tuple[str, str, str], int, tuple[str, ...]]] = []
+    guarded = 0
+    for path in _targets():
+        one = _scan(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())
+        unguarded.extend(one.unguarded)
+        guarded += one.guarded
+    return Scan(unguarded=tuple(unguarded), guarded=guarded)
+
+
+def test_every_model_string_reaches_an_f_string_through_a_guard() -> None:
+    """The sweep. An unguarded interpolation fails here with its file, line and expression."""
+    unexplained = [
+        (key, line, matched) for key, line, matched in _scan_repo().unguarded if key not in ALLOWED
+    ]
+    assert not unexplained, "unguarded model text in an f-string:\n" + "\n".join(
+        f"  {key[0]}:{line} in {key[2]} ({key[1]})  (fields: {', '.join(matched)})\n"
+        f"      wrap it in safe_token() or one_line(), or add it to ALLOWED with a reason"
+        for key, line, matched in unexplained
+    )
+
+
+def test_the_unguarded_set_is_exactly_the_allowed_table() -> None:
+    """Equality, not containment, and with duplicates kept.
+
+    The sweep on its own only says "nothing unexplained". That is also true of a sweep that finds
+    nothing, as long as `ALLOWED` is empty too -- which the review of #76 measured: crippling the
+    walk *and* emptying the table left the whole module green. Exact equality ties the two
+    together, so emptying one without the other fails.
+
+    Duplicates are kept (a sorted list, not a set) so a second interpolation that happens to
+    unparse identically to an excused one, in the same function, is not silently covered by its row.
+    **That duplicate-keeping is load-bearing, not tidiness**: the #76 review measured that a leak
+    inside a lambda, a comprehension, a nested `def` shadowing the outer name, or a same-named
+    method on another class all resolve to a key *identical* to the `ALLOWED` row, and this
+    equality is the only thing that catches them. Relaxed to containment, four leak paths re-open.
+
+    The residual, recorded because keying on text cannot close it: if one diff both deletes an
+    excused site and adds a different one in the same file, with the same enclosing-function name
+    and an identical unparse, the row excuses a site its reason does not describe. That needs four
+    things to coincide in one diff, where round one needed only the same file.
+    """
+    live = sorted(key for key, _, _ in _scan_repo().unguarded)
+    assert live == sorted(ALLOWED)
+
+
+def test_the_allowed_table_is_small() -> None:
+    """#75 asked the opt-out be rare and listed. `ALLOWED_MAX` is the "rare" half."""
+    assert len(ALLOWED) <= ALLOWED_MAX, sorted(ALLOWED)
+
+
+def test_the_sweep_names_a_new_unguarded_interpolation() -> None:
+    """The sabotage, run in-process **through `_scan`** -- the function production uses.
+
+    Without this, every assertion above is satisfied by a sweep that finds nothing: a typo'd glob,
+    an empty `MODELS`, a `_is_guarded` that returns `True` for everything, or an `ast.walk` that
+    never reaches a `JoinedStr`. Four of this project's defects were checks that could not fail;
+    this is the one that holds this check. The earlier version of this test re-implemented the
+    traversal inline, which meant it proved a *copy* of the sweep worked -- see `_scan`'s docstring.
+    """
+    fields = _string_fields()
+    assert "engagement_id" in fields and "quote" in fields
+
+    leaky = _scan(
+        'def show(readout):\n    print(f"engagement: {readout.engagement_id}")\n', "fake.py"
+    )
+    assert [key[2] for key, _, _ in leaky.unguarded] == ["readout.engagement_id"]
+    # Keyed by enclosing function, so a row cannot excuse a same-file site elsewhere.
+    assert [key[1] for key, _, _ in leaky.unguarded] == ["show"]
+    assert leaky.guarded == 0
+
+    # The guarded form of the same line is not flagged, and *is* counted -- so the sweep is not
+    # simply flagging everything, which would make the sweep above unpassable rather than
+    # meaningful, nor silently counting nothing.
+    clean = _scan(
+        "def show(readout):\n"
+        '    print(f"engagement: {safe_token(readout.engagement_id, limit=128)}")\n',
+        "fake.py",
+    )
+    assert clean.unguarded == ()
+    assert clean.guarded == 1
+
+    # And a module-level interpolation is keyed `<module>` rather than crashing.
+    top = _scan('X = f"{readout.quote}"\n', "fake.py")
+    assert [key[1] for key, _, _ in top.unguarded] == ["<module>"]
+
+
+def test_the_sweep_actually_reads_the_repo() -> None:
+    """The other way the sweep could be vacuous: finding no files, or no guarded sites either.
+
+    The guarded count comes from `_scan_repo`, the same traversal the sweep runs, so a walk that
+    never reaches a `JoinedStr` fails here regardless of what `ALLOWED` holds.
+    """
+    targets = _targets()
+    assert len(targets) >= 8, [path.name for path in targets]
+    assert all(path.is_file() for path in targets)
+    names = {path.relative_to(ROOT).as_posix() for path in targets}
+    assert {"workbench/cli/discover.py", "workbench/readout/render.py"} <= names
+
+    # 21 at the time of writing. A floor, not an equality, so adding a guarded print is not a test
+    # failure -- but losing most of them, or losing the walk, is.
+    assert _scan_repo().guarded >= 15, _scan_repo().guarded
+
+    # And a floor on the field set, which was the last way left to make this module green while
+    # sweeping almost nothing: `_string_fields()` narrowed to the six names the four ALLOWED rows
+    # and the guarded floor happen to need left all 22 tests passing, with `reason`,
+    # `strategy_note`, `rationale`, `brief`, `client` and `sponsor_principal` silently no longer
+    # swept. 19 fields across the twelve models today. Found by the review of #76.
+    assert len(_string_fields()) >= 15, sorted(_string_fields())
+
+
+def test_f_strings_are_the_only_interpolation_idiom() -> None:
+    """The assumption the sweep rests on, and the three ways round it that are refused.
+
+    An f-string sweep says nothing about `"%s" % value`, `"{}".format(value)` or
+    `"prefix: " + value`. None appears in these modules today; this fails if one arrives, so the
+    sweep is extended rather than silently bypassed.
+
+    It is **not** a completeness proof, and the review of #76 was right to say the earlier
+    docstring overclaimed. A template held in a module constant and interpolated through either
+    idiom still passes, as does `" ".join([...])` over model text. Those are reachable and
+    unreached; what this test buys is that the *common* ways to build a line without an f-string
+    cannot be used in a swept module without someone noticing.
+    """
+    fields = _string_fields()
+    offenders = []
+    for path in _targets():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "format"
+                and isinstance(node.func.value, ast.Constant)
+                and isinstance(node.func.value.value, str)
+            ):
+                offenders.append(f"{path.name}:{node.lineno} str.format")
+            if (
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Mod)
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+            ):
+                offenders.append(f"{path.name}:{node.lineno} %-format")
+            # Concatenation of a string literal with a model field: `"x: " + dropped.reason`
+            # builds a line exactly as an f-string would, and the sweep does not see it.
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                sides = (node.left, node.right)
+                literal = any(
+                    isinstance(side, ast.Constant) and isinstance(side.value, str) for side in sides
+                )
+                model = any(
+                    isinstance(inner, ast.Attribute) and inner.attr in fields
+                    for side in sides
+                    for inner in ast.walk(side)
+                )
+                if literal and model:
+                    offenders.append(f"{path.name}:{node.lineno} str concatenation")
+    assert not offenders, (
+        "a line built without an f-string in a module the sweep covers; extend the sweep: "
+        f"{offenders}"
+    )
+
+
+def test_models_are_all_listed() -> None:
+    """`MODELS` is explicit, so a model added to the store, the coordinator or the source library
+    is invisible to the sweep until someone lists it. This is what makes forgetting that fail.
+
+    All three modules, not two: `MODELS` imports `SourceRef` and `SourceText` from
+    `core/sources.py`, and the first version of this test scanned only the store and the
+    coordinator -- so a new dataclass in `sources.py` was green. Found by the review of #76.
+    """
+    from workbench.coordinator import coordinator as coordinator_module
+    from workbench.core import sources as sources_module
+    from workbench.core import store as store_module
+
+    #: Out of scope, with the reason. Held to the same bar as `ALLOWED`: a one-word excuse here
+    #: would let a real model be waved past by moving its name into this dict.
+    not_data = {
+        "_Attempt": "Coordinator-internal bookkeeping for one subagent attempt. Never rendered, "
+        "never stored, and not reachable from any output path.",
+    }
+    for name, reason in not_data.items():
+        assert len(reason) >= 40, (name, reason)
+        assert reason.strip().endswith("."), (name, reason)
+
+    defined = set()
+    for module in (store_module, coordinator_module, sources_module):
+        for name in dir(module):
+            value = getattr(module, name)
+            if (
+                dataclasses.is_dataclass(value)
+                and isinstance(value, type)
+                and value.__module__ == module.__name__
+            ):
+                defined.add(name)
+    listed = {cls.__name__ for cls in MODELS}
+    # The scan has to actually find the models, or this test passes against an empty set.
+    assert listed <= defined, sorted(listed - defined)
+    assert len(defined) >= len(MODELS)
+    missing = sorted(defined - listed - set(not_data))
+    assert not missing, (
+        "dataclasses in the store, coordinator or source library that MODELS does not cover -- add "
+        f"them to MODELS, or to `not_data` with a reason: {missing}"
+    )
+
+
+@pytest.mark.parametrize("key", sorted(ALLOWED))
+def test_every_allowance_carries_a_reason(key: tuple[str, str, str]) -> None:
+    """A row with an empty or throwaway reason is the table failing at its only job."""
+    reason = ALLOWED[key]
+    assert len(reason) >= 40, (key, reason)
+    assert reason.strip().endswith("."), (key, reason)
+    # Each row has to read on its own. A bare "as above" is how a table of reasons becomes a table
+    # of pointers, and the row a later reader lands on is whichever one the sweep names.
+    assert not reason.strip().lower().startswith("as "), (key, reason)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("safe_token(readout.engagement_id, limit=128)", True),
+        ("one_line(claim.text, limit=600)", True),
+        ("_one_line(result.strategy_note)", True),
+        ("readout.engagement_id", False),
+        # `str()` of a `str` does nothing, and `.upper()` keeps every newline and escape: both are
+        # calls, so a `_is_guarded` that merely asked "is this a call?" would pass them.
+        ("str(claim.text)", False),
+        ("claim.text.upper()", False),
+        ("repr(claim.quote)", False),
+        ("len(claim.text)", False),
+        # The guard has to be the outermost call. Here the printed value is a concatenation, and
+        # only half of it went through a guard.
+        ("claim.text + safe_token(claim.id)", False),
+        ('f"{claim.text}" if claim.verified else safe_token(claim.id)', False),
+    ],
+)
+def test_is_guarded_discriminates(expression: str, expected: bool) -> None:
+    """`_is_guarded` is the sweep's whole judgement, so it is pinned rather than trusted.
+
+    Measured while writing this file: with `_is_guarded` weakened to `isinstance(node, ast.Call)`
+    the entire module still passed, because no site in the repo today interpolates a model field
+    inside a non-guard call. The sweep was therefore correct by accident, and a later
+    `f"{str(claim.text)}"` would have satisfied it. That is the same failure mode as the four
+    checks-that-could-not-fail this project has already found, one level up: the check worked, but
+    nothing held the check's own definition of passing.
+    """
+    assert _is_guarded(ast.parse(expression, mode="eval").body) is expected
+
+
+def test_guards_are_exactly_the_real_guards() -> None:
+    """`GUARDS` names real functions, and only them.
+
+    Measured: widening `GUARDS` to include `str`, `len` and `repr` left every other test in this
+    module green. A guard set is only meaningful if something holds what may be in it, so the set
+    is pinned to its four names, each resolved to a callable and each shown to strip -- a rename in
+    `readout/text.py` fails here instead of silently emptying the sweep.
+    """
+    from workbench.cli import discover as discover_module
+    from workbench.cli import http as http_module
+    from workbench.readout import text as text_module
+
+    assert frozenset({"safe_token", "one_line", "_one_line", "_token"}) == GUARDS
+    guards = (
+        text_module.safe_token,
+        text_module.one_line,
+        discover_module._one_line,
+        http_module._token,
+    )
+    assert all(callable(guard) for guard in guards)
+    assert {guard.__name__ for guard in guards} == GUARDS
+    # And each really does strip: a "guard" that returned its input unchanged would make the whole
+    # sweep decorative. A carriage return and an escape sequence through each.
+    hostile = "a\r\x1b[2Jb"
+    for guard in guards:
+        cleaned = guard(hostile)
+        assert "\r" not in cleaned and "\x1b" not in cleaned, guard.__name__
+        assert "\n" not in cleaned, guard.__name__
