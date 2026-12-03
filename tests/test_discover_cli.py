@@ -633,21 +633,27 @@ def test_each_report_guard_caps_at_its_own_limit_not_the_default(
     )
     out = capsys.readouterr().out
 
+    prefix = "  DROPPED question: " if site == "dropped-reason" else "      unread "
+    bodies = [line.split(prefix, 1)[1] for line in out.splitlines() if line.startswith(prefix)]
+    # Exactly one, as a list rather than `next(...)`: a vanished line then fails here readably
+    # instead of raising `StopIteration`, and a *second* line -- the forgery #79 pins -- is a
+    # failure here too rather than silently picking the first.
+    assert len(bodies) == 1, bodies
     if site == "dropped-reason":
-        rendered = next(
-            line.split("  DROPPED question: ", 1)[1]
-            for line in out.splitlines()
-            if line.startswith("  DROPPED question:")
-        )
+        rendered = bodies[0]
     else:
-        body = next(
-            line.split("      unread ", 1)[1]
-            for line in out.splitlines()
-            if line.startswith("      unread ")
-        )
-        key, _, value = body.partition(": ")
+        # `partition(": ")` is unambiguous only because the filler is a run of `x`:
+        # `DOC_ID_PATTERN` excludes control characters but not `": "`, so this split would name
+        # the wrong half for #79's hostile-key input. Safe here, and stated so a later reader
+        # does not lift it onto a hostile case.
+        key, _, value = bodies[0].partition(": ")
         rendered = key if site == "unread-key" else value
 
     # Truncated to this site's cap, with the ellipsis, and so NOT to the 600-char default.
     assert rendered == "x" * cap + "…", (site, len(rendered))
-    assert len(rendered) == cap + 1
+    # Not `len(rendered) == cap + 1`, which the equality above already fixes -- it was measured in
+    # the #84 review to have zero discriminating power, deletable with every tally unchanged, the
+    # defect class this file's neighbours exist to catch. This one the equality does not imply:
+    # that the input was long enough for the cap to have anything to do, so the case cannot
+    # quietly become a test of a short string passing through untouched.
+    assert len(long) > cap
