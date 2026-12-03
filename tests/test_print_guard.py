@@ -118,8 +118,20 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _targets() -> list[Path]:
-    """The modules that build output: the CLI surface and the readout renderers."""
-    return sorted(ROOT.glob("workbench/cli/*.py")) + sorted(ROOT.glob("workbench/readout/*.py"))
+    """The modules that build output: the CLI surface and the readout renderers.
+
+    `rglob` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept too. That is
+    a partial fix for **one** of two gaps, and must not be mistaken for the fix: it does nothing
+    for a new top-level package (`workbench/exporter/`), which is still unswept. What closes that
+    is `test_every_writer_is_swept`, which finds writers anywhere under `workbench/` and fails
+    until each is in this list or in `WRITERS_OUT_OF_SCOPE` with a reason (#78).
+
+    `*.py` only matches source, so `__pycache__` (`.pyc`) and `exam_coverage.txt` are not picked up.
+    """
+    found = sorted(ROOT.glob("workbench/cli/**/*.py")) + sorted(
+        ROOT.glob("workbench/readout/**/*.py")
+    )
+    return [path for path in found if path.is_file() and "__pycache__" not in path.parts]
 
 
 def _string_fields() -> frozenset[str]:
@@ -225,6 +237,72 @@ def _scan_repo() -> Scan:
         unguarded.extend(one.unguarded)
         guarded += one.guarded
     return Scan(unguarded=tuple(unguarded), guarded=guarded)
+
+
+#: Modules under `workbench/` that write to stdout/stderr or are named `render*` but are
+#: deliberately not swept, each with the reason. Held to the same bar as `ALLOWED` and `not_data`.
+#:
+#: **Empty today, on purpose.** Every writer is already in `_targets()`. `coordinator.py`'s prompt
+#: boundary (out of scope per #75) is not a row because it has no `print` or stream writer, so the
+#: detector never reaches it; a row there would be invented. Adding a row is the point: it arrives
+#: as a diff with a reason. Because the table is empty, `test_the_writer_detector_names_new_modules`
+#: below, not a "row is still used" test, is what keeps the detector honest.
+WRITERS_OUT_OF_SCOPE: dict[str, str] = {}
+
+
+def _writers(root: Path) -> list[str]:
+    """Every module under `root/workbench` that writes to stdout or stderr, or is named `render*`.
+
+    **One function, taking the root as an argument**, for the reason `_scan`'s docstring gives: the
+    sabotage test calls this against a temp tree and production calls `_writers(ROOT)`, so a
+    crippled walk fails the sabotage instead of leaving a second copy of the traversal green.
+
+    Static, via `ast`: a `print(...)` call, a `sys.stdout` / `sys.stderr` attribute access in any
+    position (`.write(...)`, `file=sys.stderr`, a bare read such as `.isatty()`), or
+    `from sys import stdout, stderr`. Paths are relative to `root`, posix style, sorted.
+
+    **A bare read counts**, deliberately over-inclusively: `sys.stdout.isatty()` writes nothing,
+    but a module that asks about the stream is a module that is about to use it, and
+    `WRITERS_OUT_OF_SCOPE` is the escape hatch for a real exception -- with a reason, in a diff.
+
+    **What it cannot see**, stated rather than implied: the module name `sys` is matched
+    literally, so `import sys as s` and then `s.stdout` is missed, as is
+    `from sys import stdout as out` used through `out` -- though *that* module is still caught,
+    by its `ImportFrom`. `os.write(1, ...)`, a logger configured onto a stream, and a writer
+    reached through an object passed in as an argument are all missed too. This is the same
+    limitation `GUARDS` has one level up, where matching is by name: narrower than it reads, and
+    worth knowing before trusting it as a completeness proof.
+    """
+    found: list[str] = []
+    for path in sorted((root / "workbench").rglob("*.py")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        writes = path.stem.startswith("render")
+        for node in ast.walk(tree):
+            if (
+                (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "print"
+                )
+                or (
+                    isinstance(node, ast.Attribute)
+                    and node.attr in ("stdout", "stderr")
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "sys"
+                )
+                or (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module == "sys"
+                    and any(alias.name in ("stdout", "stderr") for alias in node.names)
+                )
+            ):
+                writes = True
+                break
+        if writes:
+            found.append(path.relative_to(root).as_posix())
+    return found
 
 
 def test_every_model_string_reaches_an_f_string_through_a_guard() -> None:
@@ -495,3 +573,66 @@ def test_guards_are_exactly_the_real_guards() -> None:
         cleaned = guard(hostile)
         assert "\r" not in cleaned and "\x1b" not in cleaned, guard.__name__
         assert "\n" not in cleaned, guard.__name__
+
+
+def test_every_writer_is_swept() -> None:
+    """The `MODELS` treatment for `_targets()`: a new writer fails until swept or excused (#78).
+
+    Every module under `workbench/` that prints, touches `sys.stdout`/`sys.stderr` or is named
+    `render*` must be in `_targets()` or in `WRITERS_OUT_OF_SCOPE` with a reason.
+    """
+    for name, reason in WRITERS_OUT_OF_SCOPE.items():
+        assert len(reason) >= 40, (name, reason)
+        assert reason.strip().endswith("."), (name, reason)
+
+    swept = {path.relative_to(ROOT).as_posix() for path in _targets()}
+    missing = sorted(set(_writers(ROOT)) - swept - set(WRITERS_OUT_OF_SCOPE))
+    assert not missing, (
+        "modules that write output but are not swept by test_print_guard -- they are outside "
+        "`_targets()`; extend it, or add them to WRITERS_OUT_OF_SCOPE with a reason: "
+        f"{missing}"
+    )
+
+
+def test_the_writer_detector_names_new_modules(tmp_path: Path) -> None:
+    """The sabotage, run through `_writers` -- the function production uses.
+
+    Gap 1 (a subpackage) and gap 2 (a new top-level package) are different holes, and `rglob` over
+    `cli` and `readout` covers only the first, so both are planted. A `render*` module with no
+    print, a `sys.stderr` writer and a clean module cover the other branches.
+    """
+    files = {
+        "workbench/cli/views/show.py": 'def show(x):\n    print(f"{x}")\n',
+        "workbench/exporter/dump.py": 'def dump(x):\n    print(f"{x}")\n',
+        "workbench/exporter/render_html.py": "def build() -> str:\n    return ''\n",
+        "workbench/other/err.py": "import sys\n\ndef f(x):\n    sys.stderr.write(x)\n",
+        "workbench/other/alias.py": "from sys import stdout\n",
+        "workbench/other/clean.py": "def f(x):\n    return x\n",
+    }
+    for relative, source in files.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source, encoding="utf-8")
+    cache = tmp_path / "workbench/cli/__pycache__/junk.py"
+    cache.parent.mkdir(parents=True)
+    cache.write_text("print(1)\n", encoding="utf-8")
+
+    assert _writers(tmp_path) == [
+        "workbench/cli/views/show.py",
+        "workbench/exporter/dump.py",
+        "workbench/exporter/render_html.py",
+        "workbench/other/alias.py",
+        "workbench/other/err.py",
+    ]
+
+
+def test_the_writer_detector_reads_the_repo() -> None:
+    """A floor, so the subset test cannot pass while the detector finds nothing.
+
+    Seven at the time of writing: the six writers under `workbench/cli/` (`__init__`, `demo`,
+    `discover`, `http`, `readout`, `sources`) and `workbench/readout/render.py`.
+    """
+    found = _writers(ROOT)
+    assert "workbench/cli/discover.py" in found
+    assert "workbench/readout/render.py" in found
+    assert len(found) >= 7, found
