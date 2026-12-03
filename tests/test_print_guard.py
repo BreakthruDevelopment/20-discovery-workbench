@@ -78,7 +78,8 @@ GUARDS = frozenset({"safe_token", "one_line", "_one_line", "_token"})
 #:
 #: **Adding a row here is the point.** It cannot be done without editing this file, so a new
 #: exception arrives as a test diff with a reason in it rather than as an unguarded print nobody
-#: notices. `test_every_allowance_is_still_used` fails if a row stops matching, so the table
+#: notices. `test_the_unguarded_set_is_exactly_the_allowed_table` fails if a row stops matching,
+#: so the table
 #: cannot quietly outlive the code it excuses.
 ALLOWED: dict[tuple[str, str, str], str] = {
     (
@@ -245,9 +246,18 @@ def _scan_repo() -> Scan:
 #: **Empty today, on purpose.** Every writer is already in `_targets()`. `coordinator.py`'s prompt
 #: boundary (out of scope per #75) is not a row because it has no `print` or stream writer, so the
 #: detector never reaches it; a row there would be invented. Adding a row is the point: it arrives
-#: as a diff with a reason. Because the table is empty, `test_the_writer_detector_names_new_modules`
-#: below, not a "row is still used" test, is what keeps the detector honest.
+#: as a diff with a reason.
+#:
+#: Two guarantees in `test_every_writer_is_swept` are **latent while the table is empty** -- the
+#: reason bar, and that a row still names a live writer -- so each is held by a mutation rather
+#: than by today's run: adding a row with `""` fails the bar, and a row for a module that does not
+#: write fails the liveness check. What keeps the *detector* honest is separate and live today:
+#: `test_the_writer_detector_names_new_modules` and `test_the_writer_detector_reads_the_repo`.
 WRITERS_OUT_OF_SCOPE: dict[str, str] = {}
+
+#: A bound, the `ALLOWED_MAX` treatment #75 asked for on the other opt-out table. Zero rows today,
+#: so this caps growth rather than describing it: raising it is a deliberate act with a diff.
+WRITERS_OUT_OF_SCOPE_MAX = 3
 
 
 def _writers(root: Path) -> list[str]:
@@ -579,11 +589,22 @@ def test_every_writer_is_swept() -> None:
     """The `MODELS` treatment for `_targets()`: a new writer fails until swept or excused (#78).
 
     Every module under `workbench/` that prints, touches `sys.stdout`/`sys.stderr` or is named
-    `render*` must be in `_targets()` or in `WRITERS_OUT_OF_SCOPE` with a reason.
+    `render*` must be in `_targets()` or in `WRITERS_OUT_OF_SCOPE` with a reason -- a reason that
+    meets the bar, on a row that still names a live writer, in a table under its bound.
     """
+    assert len(WRITERS_OUT_OF_SCOPE) <= WRITERS_OUT_OF_SCOPE_MAX, sorted(WRITERS_OUT_OF_SCOPE)
     for name, reason in WRITERS_OUT_OF_SCOPE.items():
         assert len(reason) >= 40, (name, reason)
         assert reason.strip().endswith("."), (name, reason)
+
+    # A row that outlives the module it excuses, or whose module stops writing, is the table
+    # quietly growing stale -- the same failure `ALLOWED`'s equality test closes one level up.
+    # Latent while the table is empty; live on the first row.
+    stale = sorted(set(WRITERS_OUT_OF_SCOPE) - set(_writers(ROOT)))
+    assert not stale, (
+        "WRITERS_OUT_OF_SCOPE excuses modules that no longer write output (or no longer exist); "
+        f"drop the row: {stale}"
+    )
 
     swept = {path.relative_to(ROOT).as_posix() for path in _targets()}
     missing = sorted(set(_writers(ROOT)) - swept - set(WRITERS_OUT_OF_SCOPE))
