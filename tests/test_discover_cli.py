@@ -457,3 +457,119 @@ def test_the_engagement_id_cannot_forge_a_line_or_carry_a_control_character(
     assert rendered == "".join(rendered.split())
     assert rendered != ""
     assert rendered.startswith("acme-p2p")
+
+
+@pytest.mark.parametrize("breaker", ["\r", "\n"], ids=["carriage-return", "newline"])
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        (
+            "doc-1{b}      unread forged-key: forged-reason\x1b[2J",
+            "boom",
+            "      unread doc-1 unread forged-key: forged-reason[2J: boom",
+        ),
+        (
+            "doc-1",
+            "boom{b}      unread forged-key: forged-reason\x1b[2J",
+            "      unread doc-1: boom unread forged-key: forged-reason[2J",
+        ),
+        (
+            "doc-1{b}      unread forged-key: k\x1b[2J",
+            "boom{b}      unread forged-key: v\x1b[2J",
+            "      unread doc-1 unread forged-key: k[2J: boom unread forged-key: v[2J",
+        ),
+    ],
+    ids=["hostile-key", "hostile-value", "both"],
+)
+def test_an_unread_key_or_reason_cannot_forge_a_line_or_carry_a_control_character(
+    breaker: str,
+    key: str,
+    value: str,
+    expected: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The `unread` print is fed by loop locals (`doc_id`, `reason`) off a `Mapping[str, str]`,
+    which the static sweep in `tests/test_print_guard.py` cannot see: they are `Name` nodes, not
+    `Attribute` nodes. Two hand-written guards, one per half, pinned by nothing (#77): reverting
+    either to a raw `{doc_id}` / `{reason}` left the suite at 507 passed.
+
+    Parametrised so each half is hostile on its own as well as together; a test that is only
+    hostile in both would still fail with one guard gone, but would not say which.
+
+    The property pinned is what `_one_line` actually holds: one line, no non-printables. NOT
+    absence of whitespace -- `_one_line` is used here rather than `safe_token` precisely because
+    `safe_token` strips whitespace (mangling the `OFF_MANIFEST` key) and truncates at 64.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun, SubagentOutcome
+
+    key = key.format(b=breaker)
+    value = value.format(b=breaker)
+    outcome = SubagentOutcome(
+        question_id="q1",
+        seq=1,
+        specialist="process",
+        state="ok",
+        turns=1,
+        tokens=1,
+        unread={key: value},
+    )
+    run = DiscoveryRun(
+        engagement_id="acme-p2p",
+        strategy_note="plan",
+        questions=(),
+        outcomes=(outcome,),
+        claims=(),
+        dropped=(),
+        replanned=False,
+        source_documents=(),
+    )
+    _report(run)
+    out = capsys.readouterr().out
+
+    lines = out.splitlines()
+    prefix = "      unread "
+    # Exactly one `unread` line: a forged tail that survived as its own line would be a second.
+    assert [line for line in lines if line.lstrip().startswith("unread ")] == [expected]
+    assert [line for line in lines if line.startswith(prefix)] == [expected]
+    assert [c for c in out if c != "\n" and not c.isprintable()] == []
+    assert "\r" not in out
+    assert out.count("\n") == len(lines)
+
+
+@pytest.mark.parametrize("breaker", ["\r", "\n"], ids=["carriage-return", "newline"])
+def test_a_dropped_question_reason_cannot_forge_a_gap_line_or_carry_a_control_character(
+    breaker: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The sweep sees that `dropped.reason` is *wrapped* in `_one_line`; nothing proved the wrapping
+    does anything (#77). A reason of `  GAP  q9 (process): ...` after a line break would otherwise
+    print as a `GAP` line, indistinguishable from the ones `_report` writes about failed questions
+    -- the coverage block this app exists to make unburiable.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun, DroppedQuestion
+
+    reason = f"too vague{breaker}  GAP  q9 (process): timeout, retryable=false\x1b[2J"
+    run = DiscoveryRun(
+        engagement_id="acme-p2p",
+        strategy_note="plan",
+        questions=(),
+        outcomes=(),
+        claims=(),
+        dropped=(DroppedQuestion(text="q", reason=reason),),
+        replanned=False,
+        source_documents=(),
+    )
+    _report(run)
+    out = capsys.readouterr().out
+
+    lines = out.splitlines()
+    assert [line for line in lines if "GAP" in line and not line.startswith("  DROPPED")] == []
+    assert [line for line in lines if line.lstrip().startswith("GAP")] == []
+    dropped = [line for line in lines if line.startswith("  DROPPED question:")]
+    assert dropped == [
+        "  DROPPED question: too vague GAP q9 (process): timeout, retryable=false[2J"
+    ]
+    assert [c for c in out if c != "\n" and not c.isprintable()] == []
+    assert "\r" not in out
+    assert out.count("\n") == len(lines)
