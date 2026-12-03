@@ -95,7 +95,7 @@ The whole deploy is one entry in [`apps.yaml`](https://github.com/BreakthruDevel
     title: Discovery Workbench
     clouds: [aws]
     image: ghcr.io/breakthrudevelopment/20-discovery-workbench
-    tag: sha-84001d2
+    tag: sha-0b3892c
     domain: app20.breakthruventures.ai
     ai: demo
 ```
@@ -116,7 +116,7 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
 
 ```bash
-TAG=sha-84001d2   # whatever apps.yaml pins for app20 at the time, not a fixed value
+TAG=sha-0b3892c   # whatever apps.yaml pins for app20 at the time, not a fixed value
 scripts/smoke.sh --url https://app20.breakthruventures.ai --build "$TAG"
 ```
 
