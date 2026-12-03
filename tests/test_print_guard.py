@@ -127,13 +127,27 @@ def _targets(root: Path) -> list[Path]:
     traversal green. It took a root for the first time in #83, which is what made the subset
     relation below testable.
 
-    `rglob` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept too. That is
-    a partial fix for **one** of two gaps, and must not be mistaken for the fix: it does nothing
-    for a new top-level package (`workbench/exporter/`), which is still unswept. What closes that
-    is `test_every_writer_is_swept`, which finds writers anywhere under `workbench/` and fails
-    until each is in this list or in `WRITERS_OUT_OF_SCOPE` with a reason (#78).
+    A recursive `**` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept
+    too. That is a partial fix for **one** of two gaps, and must not be mistaken for the fix: it
+    does nothing for a new top-level package (`workbench/exporter/`), which is still unswept. What
+    closes that is `test_every_writer_is_swept`, which finds writers anywhere under `workbench/`
+    and fails until each is in this list or in `WRITERS_OUT_OF_SCOPE` with a reason (#78). Both
+    halves are pinned against a tree now: the subpackage half by
+    `test_the_target_walk_reaches_subpackages_and_skips_caches` (#88), the top-level half by
+    `_sweep_gaps`' sabotages (#83). (This said "`rglob`" until #88. The calls are `glob` with an
+    explicit `**` -- the same walk under a different name, but the name was wrong.)
 
-    `*.py` only matches source, so `__pycache__` (`.pyc`) and `exam_coverage.txt` are not picked up.
+    `*.py` keeps `exam_coverage.txt` out -- a real non-`.py` file in a swept package. Four
+    existing tests fail if it stops doing so, but only incidentally: they raise `SyntaxError` out
+    of `ast.parse` on that file rather than asserting the rule. #88's `notes.txt` plant is what
+    asserts it. **Both of the filters below are
+    defensive**, and neither removes anything from the real tree (17 paths before and after each):
+    a real `__pycache__` holds `.pyc` and never `.py`, so nothing CPython produces reaches the
+    `__pycache__` filter, and `glob` only yields a *directory* matching `*.py` if someone creates
+    one. The asymmetry is plausibility, not power: a directory named `foo.py` is a human artifact
+    one can imagine, a `.py` inside `__pycache__` is not. Until #88 this paragraph named only
+    `*.py` -- true as far as it went, but it **omitted** the other two mechanisms, and #88 plants
+    against both.
     """
     found = sorted(root.glob("workbench/cli/**/*.py")) + sorted(
         root.glob("workbench/readout/**/*.py")
@@ -837,3 +851,87 @@ def test_the_writer_detector_reads_the_repo() -> None:
     assert "workbench/cli/discover.py" in found
     assert "workbench/readout/render.py" in found
     assert len(found) >= 7, found
+
+
+def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) -> None:
+    """`_targets`' own walk, against a tree -- the subpackage half of its docstring (#88).
+
+    That docstring promises that "a module in a *subpackage* of either (`workbench/cli/views/`) is
+    swept too", and names it a partial fix for one of two gaps. (It said "`rglob`" where the calls
+    are `glob` with an explicit `**`; #88 corrected that wording in the same change, so this
+    paragraph no longer quotes it.) #83 closed the other gap (a new
+    top-level package) with `_sweep_gaps` and its sabotages. **This half was held by nothing.**
+    Measured on `main`, before this test existed -- *not* at this branch's head, where the same
+    mutation fails: narrowing both globs from `**/*.py` to `*.py`, so no subpackage is swept at
+    all, left the module at 33 passed and the suite at 530 passed, 3 skipped -- green, because no
+    subpackage exists under `cli/` or `readout/` today. A future
+    `workbench/cli/views/show.py` would have been silently unswept with the docstring still
+    promising otherwise.
+
+    `test_the_sweep_actually_reads_the_repo` cannot hold it either: its floors (>= 8 targets, the
+    two named files) are all satisfied by the top-level modules alone.
+
+    Both packages get a subpackage, since the two globs are separate expressions and one could
+    lose its `**` while the other kept it. The other three things the walk does are pinned here
+    too, and they divide: **the two filters were held by nothing at all**, the scoping was already
+    held elsewhere.
+
+    - `__pycache__` is excluded, and `is_file()` drops a path matching `*.py` that is a
+      **directory** -- which `glob` alone does not do. Measured on `main`: dropping either leaves
+      the module at 33 passed, because on the real tree neither removes anything (17 paths before
+      and after each). So these two were held by nothing, anywhere.
+      The planted cache sits inside the subpackage, but that placement is **not** pinned: the #91
+      review measured all six mutations caught identically with it at the top level, since the
+      filter tests the whole path's `parts`. Recorded because an earlier draft gave the placement
+      a reason it does not have.
+    - A non-`.py` file is not a target, and neither is a module outside `cli/` and `readout/`.
+      **Neither was unheld**, and a previous draft of this docstring said both were. But the two
+      halves are held *differently*, which is the distinction that matters in this module, and the
+      #91 review had to read the failure messages rather than the counts to see it:
+
+      The **outside-package** half is held deliberately -- widening both globs to
+      `workbench/**/*.py` fails **5** pre-existing tests, and both `_sweep_gaps` sabotages fail by
+      assertion (`AssertionError: [] == ['workbench/exporter/dump.py']`) against a planted tree.
+
+      The **extension** half is held only incidentally. Widening both globs to `**/*` fails **4**
+      pre-existing tests, and all four are `SyntaxError: invalid syntax` out of `ast.parse` on
+      line 4 of `workbench/cli/exam_coverage.txt`: the sweep *crashes* on a non-Python file in a
+      swept package. **No test asserts the extension rule.** Delete that data file and all four go
+      green (33 passed) -- and the hold does not even come from one place: making `_scan` tolerant
+      of a parse failure leaves `test_f_strings_are_the_only_interpolation_idiom` still failing,
+      because it loops `_targets(ROOT)` and runs its **own** `ast.parse`, never going through
+      `_scan`. Two independent crash sites, and that survivor fails on a `SyntaxError` too, not an
+      assertion. (An earlier draft of this sentence said a tolerant `_scan` turned all four green;
+      the #91 review measured 1 failed, 32 passed. The error flattered the old code, and the
+      correction makes this paragraph's point stronger rather than weaker.) "Held" everywhere else
+      in this module means a test asserts it, and a guard that fires only because something
+      unrelated crashes is the nearest cousin of one that cannot fire -- so this is the half most
+      worth pinning here, and it is `notes.txt` that pins it.
+
+      Both plants are load-bearing **within this test**, per the #91 review: `notes.txt` is the
+      only plant making this test catch a glob widened to `**/*`, and `coordinator/outside.py` the
+      only one making it catch a glob widened to `workbench/**/*.py`. (That first mutation was
+      called "narrowed to `*`" in the #91 review and in an earlier draft here. It is a
+      widening -- `*` matches more than `*.py`, not less.)
+
+    The exact sorted list rather than a set, so the order `_scan_repo` walks in is pinned as well.
+    """
+    files = {
+        "workbench/cli/top.py": 'def f(x):\n    print(f"{x}")\n',
+        "workbench/cli/views/show.py": 'def f(x):\n    print(f"{x}")\n',
+        "workbench/cli/views/__pycache__/junk.py": "print(1)\n",
+        "workbench/cli/notes.txt": "not python\n",
+        "workbench/readout/top.py": "def f(x):\n    return x\n",
+        "workbench/readout/parts/bit.py": "def f(x):\n    return x\n",
+        "workbench/coordinator/outside.py": 'def f(x):\n    print(f"{x}")\n',
+    }
+    _plant(tmp_path, files)
+    # A *directory* whose name matches `*.py`: `glob` yields it, and only `is_file()` drops it.
+    (tmp_path / "workbench/cli/adirectory.py").mkdir()
+
+    assert [path.relative_to(tmp_path).as_posix() for path in _targets(tmp_path)] == [
+        "workbench/cli/top.py",
+        "workbench/cli/views/show.py",
+        "workbench/readout/parts/bit.py",
+        "workbench/readout/top.py",
+    ]
