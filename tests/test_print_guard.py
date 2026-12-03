@@ -127,13 +127,22 @@ def _targets(root: Path) -> list[Path]:
     traversal green. It took a root for the first time in #83, which is what made the subset
     relation below testable.
 
-    `rglob` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept too. That is
-    a partial fix for **one** of two gaps, and must not be mistaken for the fix: it does nothing
-    for a new top-level package (`workbench/exporter/`), which is still unswept. What closes that
-    is `test_every_writer_is_swept`, which finds writers anywhere under `workbench/` and fails
-    until each is in this list or in `WRITERS_OUT_OF_SCOPE` with a reason (#78).
+    A recursive `**` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept
+    too. That is a partial fix for **one** of two gaps, and must not be mistaken for the fix: it
+    does nothing for a new top-level package (`workbench/exporter/`), which is still unswept. What
+    closes that is `test_every_writer_is_swept`, which finds writers anywhere under `workbench/`
+    and fails until each is in this list or in `WRITERS_OUT_OF_SCOPE` with a reason (#78). Both
+    halves are pinned against a tree now: the subpackage half by
+    `test_the_target_walk_reaches_subpackages_and_skips_caches` (#88), the top-level half by
+    `_sweep_gaps`' sabotages (#83). (This said "`rglob`" until #88. The calls are `glob` with an
+    explicit `**` -- the same walk under a different name, but the name was wrong.)
 
-    `*.py` only matches source, so `__pycache__` (`.pyc`) and `exam_coverage.txt` are not picked up.
+    `*.py` keeps `exam_coverage.txt` out. A real `__pycache__` holds `.pyc` and never `.py`, so
+    the explicit `__pycache__` filter below is **defensive** rather than load-bearing against
+    anything CPython produces; it costs nothing, and it is what #88's sabotage plants against.
+    `is_file()` is not decoration either: `glob` yields a *directory* whose name happens to match
+    `*.py`, and nothing else drops it. Until #88 this paragraph credited `*.py` alone with both,
+    which conflates three mechanisms.
     """
     found = sorted(root.glob("workbench/cli/**/*.py")) + sorted(
         root.glob("workbench/readout/**/*.py")
@@ -845,9 +854,10 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
     That docstring says "`rglob` so a module in a *subpackage* of either (`workbench/cli/views/`)
     is swept too", and names it a partial fix for one of two gaps. #83 closed the other gap (a new
     top-level package) with `_sweep_gaps` and its sabotages. **This half was held by nothing.**
-    Measured at the head of #88: narrowing both globs from `**/*.py` to `*.py`, so no subpackage is
-    swept at all, left the module at 33 passed and the suite at 530 passed, 3 skipped -- green,
-    because no subpackage exists under `cli/` or `readout/` today. A future
+    Measured on `main`, before this test existed -- *not* at this branch's head, where the same
+    mutation fails: narrowing both globs from `**/*.py` to `*.py`, so no subpackage is swept at
+    all, left the module at 33 passed and the suite at 530 passed, 3 skipped -- green, because no
+    subpackage exists under `cli/` or `readout/` today. A future
     `workbench/cli/views/show.py` would have been silently unswept with the docstring still
     promising otherwise.
 
@@ -856,13 +866,20 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
 
     Both packages get a subpackage, since the two globs are separate expressions and one could
     lose its `**` while the other kept it. The other three things the walk does are pinned here
-    too, for the same reason -- each is currently observable only through the repo's real layout:
+    too, and they were held by **nothing at all** -- not, as an earlier draft of this docstring
+    said, "observable only through the repo's real layout". Measured on `main`: dropping either
+    filter left the module at 33 passed, because on the real tree neither removes anything.
 
-    - `__pycache__` is excluded (the directory is planted *inside* the subpackage, which is where
-      a walk that filters only the top level would still reach it);
-    - a path matching `*.py` that is a **directory** is dropped by `is_file()`, which `glob` alone
-      does not do;
-    - a non-`.py` file is not a target, and neither is a module outside `cli/` and `readout/`.
+    - `__pycache__` is excluded. The planted cache sits inside the subpackage, but that placement
+      is **not** pinned: the #91 review measured all six mutations caught identically with it at
+      the top level, since the filter tests the whole path's `parts`. Recorded because an earlier
+      draft gave the placement a reason it does not have.
+    - A path matching `*.py` that is a **directory** is dropped by `is_file()`, which `glob` alone
+      does not do.
+    - A non-`.py` file is not a target, and neither is a module outside `cli/` and `readout/`.
+      Both plants earn their place, per the #91 review: `notes.txt` is the only thing making this
+      test catch a glob narrowed to `*`, and `coordinator/outside.py` the only thing making it
+      catch one widened to `workbench/**/*.py`.
 
     The exact sorted list rather than a set, so the order `_scan_repo` walks in is pinned as well.
     """
