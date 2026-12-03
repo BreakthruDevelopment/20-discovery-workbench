@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import typing
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -117,8 +118,14 @@ ALLOWED_MAX = 6
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _targets() -> list[Path]:
+def _targets(root: Path) -> list[Path]:
     """The modules that build output: the CLI surface and the readout renderers.
+
+    **One function, taking the root as an argument**, for the reason `_scan`'s and `_writers`'
+    docstrings give: the sabotage tests call it against a temp tree and production calls
+    `_targets(ROOT)`, so a crippled walk fails a sabotage instead of leaving a second copy of the
+    traversal green. It took a root for the first time in #83, which is what made the subset
+    relation below testable.
 
     `rglob` so a module in a *subpackage* of either (`workbench/cli/views/`) is swept too. That is
     a partial fix for **one** of two gaps, and must not be mistaken for the fix: it does nothing
@@ -128,8 +135,8 @@ def _targets() -> list[Path]:
 
     `*.py` only matches source, so `__pycache__` (`.pyc`) and `exam_coverage.txt` are not picked up.
     """
-    found = sorted(ROOT.glob("workbench/cli/**/*.py")) + sorted(
-        ROOT.glob("workbench/readout/**/*.py")
+    found = sorted(root.glob("workbench/cli/**/*.py")) + sorted(
+        root.glob("workbench/readout/**/*.py")
     )
     return [path for path in found if path.is_file() and "__pycache__" not in path.parts]
 
@@ -232,7 +239,7 @@ def _scan_repo() -> Scan:
     """`_scan` over every target, folded into one result."""
     unguarded: list[tuple[tuple[str, str, str], int, tuple[str, ...]]] = []
     guarded = 0
-    for path in _targets():
+    for path in _targets(ROOT):
         one = _scan(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())
         unguarded.extend(one.unguarded)
         guarded += one.guarded
@@ -247,13 +254,11 @@ def _scan_repo() -> Scan:
 #: detector never reaches it; a row there would be invented. Adding a row is the point: it arrives
 #: as a diff with a reason.
 #:
-#: **Three** guarantees in `test_every_writer_is_swept` are **latent while the table is empty**:
-#: the reason bar, the bound below, and that a row still excuses something. Each is deletable
-#: today with the module green, so each is held by a mutation rather than by a run: a row with
-#: `""` fails the bar, a row naming a module that is not an unswept writer fails the liveness
-#: check, and a bound below the row count fails that. (The bound is doubly latent -- it also
-#: cannot fail at one to three rows.) What keeps the *detector* honest is separate and live today:
-#: `test_the_writer_detector_names_new_modules` and `test_the_writer_detector_reads_the_repo`.
+#: An empty table used to make four guarantees of `test_every_writer_is_swept` latent -- the
+#: reason bar, the bound, the liveness (`stale`) check, and the headline `missing` relation, each
+#: deletable with the module at 25 passed. **Closed in #83**: the relations now take the table and
+#: the root as arguments, and the sabotage tests below exercise each against a synthetic table and
+#: a temp tree, so none of the four depends on this table having rows.
 WRITERS_OUT_OF_SCOPE: dict[str, str] = {}
 
 #: A bound, the `ALLOWED_MAX` treatment #75 asked for on the other opt-out table. Zero rows today,
@@ -399,7 +404,7 @@ def test_the_sweep_actually_reads_the_repo() -> None:
     The guarded count comes from `_scan_repo`, the same traversal the sweep runs, so a walk that
     never reaches a `JoinedStr` fails here regardless of what `ALLOWED` holds.
     """
-    targets = _targets()
+    targets = _targets(ROOT)
     assert len(targets) >= 8, [path.name for path in targets]
     assert all(path.is_file() for path in targets)
     names = {path.relative_to(ROOT).as_posix() for path in targets}
@@ -432,7 +437,7 @@ def test_f_strings_are_the_only_interpolation_idiom() -> None:
     """
     fields = _string_fields()
     offenders = []
-    for path in _targets():
+    for path in _targets(ROOT):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if (
@@ -586,44 +591,208 @@ def test_guards_are_exactly_the_real_guards() -> None:
         assert "\n" not in cleaned, guard.__name__
 
 
+def _sweep_gaps(root: Path, excused: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """`(missing, stale)` for a tree: writers the sweep does not cover, and rows that excuse none.
+
+    **Taking the root and the table as arguments is the point of #83.** Before it, this relation
+    was inline in `test_every_writer_is_swept` against `ROOT` and `WRITERS_OUT_OF_SCOPE`, and both
+    halves were vacuous: `_targets()` already covers every writer in the repo, so `excusable` was
+    empty, and the table was empty too. Measured in the #80 round-3 review and again at the head
+    of #83: deleting the `missing` assertion left the module at **25 passed**, and so did deleting
+    the `stale` one. The check worked; nothing held the check's own definition of passing, which is
+    the shape `_scan`'s and `_writers`' docstrings were written about. Now production calls
+    `_sweep_gaps(ROOT, WRITERS_OUT_OF_SCOPE)` and the sabotage tests call it against a temp tree.
+
+    `missing` is the writers that are neither swept nor excused -- a new top-level package
+    (`workbench/exporter/`) is the realistic arrival, since `_targets()`' `rglob` reaches a new
+    *subpackage* of `cli` or `readout` but nothing outside them.
+
+    `stale` is rows that excuse nothing. The excusable set subtracts the **swept** writers rather
+    than only the detected ones, which keeps the drift path closed: a row added for a new package,
+    `_targets()` later extended to cover it, and the row living on excusing a module that is swept
+    anyway. Measured in the #80 re-review -- a row for `cli/demo.py`, a live writer already inside
+    `_targets()`, left the module at 25 passed.
+    """
+    swept = {path.relative_to(root).as_posix() for path in _targets(root)}
+    excusable = set(_writers(root)) - swept
+    return sorted(excusable - set(excused)), sorted(set(excused) - excusable)
+
+
+def _table_complaints(excused: Mapping[str, str], *, bound: int) -> list[str]:
+    """Why a `WRITERS_OUT_OF_SCOPE`-shaped table fails its bar, one complaint per fault.
+
+    The same #83 treatment as `_sweep_gaps`, for the same reason: held against the module's own
+    empty table, the reason bar never ran a loop iteration and the bound could not fail at one to
+    three rows. Measured at the head of #83: deleting the reason loop left the module at 25 passed,
+    and so did lowering the bound to 1. The bound was not *entirely* inert -- a bound of `-1` does
+    fail against zero rows -- but that is not a mutation anyone makes, which is why the comment on
+    the table called it doubly latent rather than live.
+
+    Returns a list rather than asserting, so a caller can assert emptiness and a sabotage test can
+    assert *which* fault was named. The reasons are literals in this module, never parsed input, so
+    building a message from one is not the leak shape `core/errors.py` is written against.
+    """
+    complaints: list[str] = []
+    if len(excused) > bound:
+        complaints.append(f"table of {len(excused)} row(s) is over its bound of {bound}")
+    for name in sorted(excused):
+        reason = excused[name]
+        stripped = reason.strip()
+        if len(reason) < 40:
+            complaints.append(f"{name}: reason is shorter than 40 characters")
+        if not stripped.endswith("."):
+            complaints.append(f"{name}: reason does not end in a full stop")
+        # The "as above" clause too, or "the same bar as `ALLOWED`" is one assertion short.
+        if stripped.lower().startswith("as "):
+            complaints.append(f"{name}: reason defers with an 'as ...' clause")
+    return complaints
+
+
 def test_every_writer_is_swept() -> None:
     """The `MODELS` treatment for `_targets()`: a new writer fails until swept or excused (#78).
 
     Every module under `workbench/` that prints, touches `sys.stdout`/`sys.stderr` or is named
     `render*` must be in `_targets()` or in `WRITERS_OUT_OF_SCOPE` with a reason -- a reason that
     meets the bar, on a row that still excuses an unswept writer, in a table under its bound.
+
+    **A thin caller, since #83.** Every guarantee it states lives in `_sweep_gaps` or
+    `_table_complaints`, and each is exercised against a temp tree and a synthetic table by the
+    sabotage tests below. Before that, all four were assertions that could only fail if someone
+    changed the repo: this test's own definition of passing was held by nothing, which is what the
+    #80 round-3 review measured and #83 closed.
+
+    The relation refuses one arguably-legitimate row: a documentary one for a writer `_writers`
+    cannot see (`import sys as s`). That row is inert either way, and its home is `_writers`' own
+    "what it cannot see" docstring, not a table of sweep exemptions.
     """
-    assert len(WRITERS_OUT_OF_SCOPE) <= WRITERS_OUT_OF_SCOPE_MAX, sorted(WRITERS_OUT_OF_SCOPE)
-    for name, reason in WRITERS_OUT_OF_SCOPE.items():
-        assert len(reason) >= 40, (name, reason)
-        assert reason.strip().endswith("."), (name, reason)
-        # The "as above" clause too, or "the same bar as `ALLOWED`" is one assertion short.
-        assert not reason.strip().lower().startswith("as "), (name, reason)
-
-    # The excusable set is the writers the sweep does *not* already cover. Subtracting only the
-    # detected writers would leave the realistic drift path open: a row added for a new package,
-    # `_targets()` later extended to cover it, and the row lives on excusing a module that is
-    # swept anyway. Measured in the #80 re-review -- a row for `cli/demo.py`, a live writer
-    # already inside `_targets()`, left the module at 25 passed.
-    #
-    # The relation refuses one arguably-legitimate row: a documentary one for a writer
-    # `_writers` cannot see (`import sys as s`). That row is inert either way, and its home is
-    # `_writers`' own "what it cannot see" docstring, not a table of sweep exemptions.
-    swept = {path.relative_to(ROOT).as_posix() for path in _targets()}
-    excusable = set(_writers(ROOT)) - swept
-
-    stale = sorted(set(WRITERS_OUT_OF_SCOPE) - excusable)
+    missing, stale = _sweep_gaps(ROOT, WRITERS_OUT_OF_SCOPE)
     assert not stale, (
         "WRITERS_OUT_OF_SCOPE rows that excuse nothing -- the module no longer writes output, no "
         f"longer exists, or is already swept by `_targets()`; drop the row: {stale}"
     )
-
-    missing = sorted(excusable - set(WRITERS_OUT_OF_SCOPE))
     assert not missing, (
         "modules that write output but are not swept by test_print_guard -- they are outside "
         "`_targets()`; extend it, or add them to WRITERS_OUT_OF_SCOPE with a reason: "
         f"{missing}"
     )
+    complaints = _table_complaints(WRITERS_OUT_OF_SCOPE, bound=WRITERS_OUT_OF_SCOPE_MAX)
+    assert not complaints, complaints
+
+
+#: The tree the `_sweep_gaps` sabotages are measured against: one writer `_targets()` sweeps
+#: (under `cli/`), one it does not (a new top-level package, the arrival `rglob` cannot reach),
+#: and one non-writer, so a relation that simply returned every module would fail too.
+_SABOTAGE_TREE = {
+    "workbench/cli/shown.py": 'def f(x):\n    print(f"{x}")\n',
+    "workbench/exporter/dump.py": 'def f(x):\n    print(f"{x}")\n',
+    "workbench/exporter/quiet.py": "def f(x):\n    return x\n",
+}
+
+_GOOD_REASON = "A reason long enough to clear the forty-character bar, ending in a full stop."
+
+
+def _plant(root: Path, files: Mapping[str, str]) -> None:
+    for relative, source in files.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source, encoding="utf-8")
+
+
+def test_the_sweep_gap_relation_names_a_writer_outside_the_sweep(tmp_path: Path) -> None:
+    """The sabotage #83 asked for: a writer in a new top-level package, and it must be **named**.
+
+    This is what `test_every_writer_is_swept`'s headline assertion could not do. Planting a module
+    under `workbench/` and observing the failure is how #78 was verified by hand, and by the
+    reviewer twice, but no test did it -- so deleting the assertion left the module at 25 passed.
+    Now the relation is exercised directly and the assertion above is a thin caller of it.
+
+    `quiet.py` is in the tree so that a relation returning every module, rather than every
+    *writer*, fails here instead of passing.
+    """
+    _plant(tmp_path, _SABOTAGE_TREE)
+
+    missing, stale = _sweep_gaps(tmp_path, {})
+
+    assert missing == ["workbench/exporter/dump.py"], missing
+    assert stale == [], stale
+
+
+def test_the_sweep_gap_relation_accepts_an_excusing_row_and_names_a_dead_one(
+    tmp_path: Path,
+) -> None:
+    """The other three states of the same relation, each against the same planted tree.
+
+    The `cli/shown.py` case is the #80 re-review's drift path, which is the reason `excusable`
+    subtracts the swept writers and not merely the detected ones: a row for a module that is
+    already inside `_targets()` excuses nothing, and before #83 it left the module at 25 passed.
+    """
+    _plant(tmp_path, _SABOTAGE_TREE)
+
+    # A row that does excuse the unswept writer: nothing missing, nothing stale.
+    missing, stale = _sweep_gaps(tmp_path, {"workbench/exporter/dump.py": _GOOD_REASON})
+    assert (missing, stale) == ([], []), (missing, stale)
+
+    # A row for a writer that IS swept -- excuses nothing, so it is stale.
+    missing, stale = _sweep_gaps(tmp_path, {"workbench/cli/shown.py": _GOOD_REASON})
+    assert stale == ["workbench/cli/shown.py"], stale
+    assert missing == ["workbench/exporter/dump.py"], missing
+
+    # A row for a module that does not exist at all -- likewise stale.
+    _, stale = _sweep_gaps(tmp_path, {"workbench/gone.py": _GOOD_REASON})
+    assert stale == ["workbench/gone.py"], stale
+
+
+@pytest.mark.parametrize(
+    ("table", "bound", "expected"),
+    [
+        ({}, 3, []),
+        ({"a.py": _GOOD_REASON}, 3, []),
+        (
+            {"a.py": "Too short, but ends in a full stop."},
+            3,
+            ["a.py: reason is shorter than 40 characters"],
+        ),
+        (
+            {"a.py": "A reason long enough to clear the forty-character bar but unpunctuated"},
+            3,
+            ["a.py: reason does not end in a full stop"],
+        ),
+        (
+            {"a.py": "As above, which defers instead of giving a reason of its very own here."},
+            3,
+            ["a.py: reason defers with an 'as ...' clause"],
+        ),
+        (
+            {"a.py": _GOOD_REASON, "b.py": _GOOD_REASON},
+            1,
+            ["table of 2 row(s) is over its bound of 1"],
+        ),
+    ],
+    ids=["empty", "good", "short", "unpunctuated", "defers", "over-bound"],
+)
+def test_the_reason_bar_and_the_bound_judge_a_synthetic_table(
+    table: dict[str, str], bound: int, expected: list[str]
+) -> None:
+    """The three table guarantees, no longer latent on an empty table (#83).
+
+    Measured at the head of #83, against the module's own empty `WRITERS_OUT_OF_SCOPE`: deleting
+    the reason loop left the module at 25 passed, and so did lowering the bound to 1. A loop over
+    an empty table runs no iterations and `0 <= 1` holds, so neither could fail on a real
+    mutation. Fed a table with rows, both do.
+
+    The `empty` and `good` cases hold the inverse: a bar that complains when **nothing** is wrong.
+    `if not complaints: complaints.append(...)` fails `[empty]`, `[good]` and the caller -- and with
+    those two cases removed it fails the caller alone, so inside this test they are the only thing
+    holding it.
+
+    They are **not** what catches a bar that complains about everything, which an earlier draft of
+    this docstring and of #83's PR body both claimed. Measured: seeding a constant complaint fails
+    7, and still fails 5 with `[empty]` and `[good]` removed, because the assertion compares the
+    complaint list by **equality** rather than emptiness -- so each fault case rejects a spurious
+    extra complaint on its own. Recorded rather than quietly corrected, since the claim was wrong
+    in the module whose whole purpose is to hold claims to the assertion bar.
+    """
+    assert _table_complaints(table, bound=bound) == expected
 
 
 def test_the_writer_detector_names_new_modules(tmp_path: Path) -> None:
