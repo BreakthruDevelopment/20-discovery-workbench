@@ -780,9 +780,17 @@ def test_the_reason_bar_and_the_bound_judge_a_synthetic_table(
     an empty table runs no iterations and `0 <= 1` holds, so neither could fail on a real
     mutation. Fed a table with rows, both do.
 
-    The `empty` and `good` cases are the other half: a bar that complained about everything would
-    pass every sabotage above while failing the module's own table, so the no-complaint cases are
-    what stop this test being satisfied by a relation that always complains.
+    The `empty` and `good` cases hold the inverse: a bar that complains when **nothing** is wrong.
+    `if not complaints: complaints.append(...)` fails `[empty]`, `[good]` and the caller -- and with
+    those two cases removed it fails the caller alone, so inside this test they are the only thing
+    holding it.
+
+    They are **not** what catches a bar that complains about everything, which an earlier draft of
+    this docstring and of #83's PR body both claimed. Measured: seeding a constant complaint fails
+    7, and still fails 5 with `[empty]` and `[good]` removed, because the assertion compares the
+    complaint list by **equality** rather than emptiness -- so each fault case rejects a spurious
+    extra complaint on its own. Recorded rather than quietly corrected, since the claim was wrong
+    in the module whose whole purpose is to hold claims to the assertion bar.
     """
     assert _table_complaints(table, bound=bound) == expected
 
