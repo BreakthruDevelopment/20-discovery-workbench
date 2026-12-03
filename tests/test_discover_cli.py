@@ -573,3 +573,90 @@ def test_a_dropped_question_reason_cannot_forge_a_gap_line_or_carry_a_control_ch
     assert [c for c in out if c != "\n" and not c.isprintable()] == []
     assert "\r" not in out
     assert out.count("\n") == len(lines)
+
+
+@pytest.mark.parametrize(
+    ("site", "cap"),
+    [("unread-key", 256), ("unread-value", 300), ("dropped-reason", 300)],
+)
+def test_each_report_guard_caps_at_its_own_limit_not_the_default(
+    site: str, cap: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#79 pinned that the three `_report` guards *flatten*; nothing pinned that they **cap**.
+
+    Measured in the #79 review: dropping `limit=` from all three -- so each falls back to
+    `_one_line`'s 600-character default -- left the suite at 515 passed. The cap half of each
+    guard was then in exactly the position the whole of them was in before #79, one level in
+    (#82).
+
+    Each site is asserted against **its own** cap rather than a shared one, because the three
+    differ (256 at the `unread` key, 300 at both reasons) and all three differ from the 600
+    default: a single shared assertion could not tell a site that lost its `limit=` from one that
+    kept it. The `…` is asserted too -- a silent cut is exactly what the `_report` comment objects
+    to in `safe_token`, which drops the `DocId` digest with no ellipsis.
+
+    The filler is a single run of one repeated printable character, so `_one_line`'s flatten step
+    cannot shorten it and the only thing deciding the rendered length is the cap.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun, DroppedQuestion, SubagentOutcome
+
+    long = "x" * (cap + 50)
+    outcomes: tuple[SubagentOutcome, ...] = ()
+    dropped: tuple[DroppedQuestion, ...] = ()
+    if site == "dropped-reason":
+        dropped = (DroppedQuestion(text="q", reason=long),)
+    else:
+        unread = {long: "boom"} if site == "unread-key" else {"doc-1": long}
+        outcomes = (
+            SubagentOutcome(
+                question_id="q1",
+                seq=1,
+                specialist="process",
+                state="ok",
+                turns=1,
+                tokens=1,
+                unread=unread,
+            ),
+        )
+    _report(
+        DiscoveryRun(
+            engagement_id="acme-p2p",
+            strategy_note="plan",
+            questions=(),
+            outcomes=outcomes,
+            claims=(),
+            dropped=dropped,
+            replanned=False,
+            source_documents=(),
+        )
+    )
+    out = capsys.readouterr().out
+
+    prefix = "  DROPPED question: " if site == "dropped-reason" else "      unread "
+    bodies = [line.split(prefix, 1)[1] for line in out.splitlines() if line.startswith(prefix)]
+    # Exactly one, as a list rather than `next(...)`: a vanished line then fails here readably
+    # instead of raising `StopIteration`, and a *second* line -- the forgery #79 pins -- is a
+    # failure here too rather than silently picking the first.
+    assert len(bodies) == 1, bodies
+    if site == "dropped-reason":
+        rendered = bodies[0]
+    else:
+        # `partition(": ")` is unambiguous only because the filler is a run of `x`:
+        # `DOC_ID_PATTERN` excludes control characters but not `": "`, so this split would name
+        # the wrong half for #79's hostile-key input. Safe here, and stated so a later reader
+        # does not lift it onto a hostile case.
+        key, _, value = bodies[0].partition(": ")
+        rendered = key if site == "unread-key" else value
+
+    # The precondition, and it goes *first* because that is the only position in which it can
+    # fire. Below the equality it is unreachable-when-false: `_one_line` appends the `…` only on
+    # its truncation branch, so `rendered == "x" * cap + "…"` already entails a longer-than-cap
+    # input, and the equality fails first on a shortened filler. Two earlier attempts at this one
+    # line were both measured in the #84 review to have no discriminating power at all --
+    # `len(rendered) == cap + 1`, implied by the equality, and then this same assertion placed
+    # below it. Here it is reachable, and it buys a precise diagnosis ("the filler no longer
+    # exceeds the cap") in place of a 300-character string diff.
+    assert len(long) > cap, (site, cap, len(long))
+    # Truncated to this site's cap, with the ellipsis, and so NOT to the 600-char default.
+    assert rendered == "x" * cap + "…", (site, len(rendered))
