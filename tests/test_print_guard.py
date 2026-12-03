@@ -837,3 +837,51 @@ def test_the_writer_detector_reads_the_repo() -> None:
     assert "workbench/cli/discover.py" in found
     assert "workbench/readout/render.py" in found
     assert len(found) >= 7, found
+
+
+def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) -> None:
+    """`_targets`' own walk, against a tree -- the `rglob` half of its docstring (#88).
+
+    That docstring says "`rglob` so a module in a *subpackage* of either (`workbench/cli/views/`)
+    is swept too", and names it a partial fix for one of two gaps. #83 closed the other gap (a new
+    top-level package) with `_sweep_gaps` and its sabotages. **This half was held by nothing.**
+    Measured at the head of #88: narrowing both globs from `**/*.py` to `*.py`, so no subpackage is
+    swept at all, left the module at 33 passed and the suite at 530 passed, 3 skipped -- green,
+    because no subpackage exists under `cli/` or `readout/` today. A future
+    `workbench/cli/views/show.py` would have been silently unswept with the docstring still
+    promising otherwise.
+
+    `test_the_sweep_actually_reads_the_repo` cannot hold it either: its floors (>= 8 targets, the
+    two named files) are all satisfied by the top-level modules alone.
+
+    Both packages get a subpackage, since the two globs are separate expressions and one could
+    lose its `**` while the other kept it. The other three things the walk does are pinned here
+    too, for the same reason -- each is currently observable only through the repo's real layout:
+
+    - `__pycache__` is excluded (the directory is planted *inside* the subpackage, which is where
+      a walk that filters only the top level would still reach it);
+    - a path matching `*.py` that is a **directory** is dropped by `is_file()`, which `glob` alone
+      does not do;
+    - a non-`.py` file is not a target, and neither is a module outside `cli/` and `readout/`.
+
+    The exact sorted list rather than a set, so the order `_scan_repo` walks in is pinned as well.
+    """
+    files = {
+        "workbench/cli/top.py": 'def f(x):\n    print(f"{x}")\n',
+        "workbench/cli/views/show.py": 'def f(x):\n    print(f"{x}")\n',
+        "workbench/cli/views/__pycache__/junk.py": "print(1)\n",
+        "workbench/cli/notes.txt": "not python\n",
+        "workbench/readout/top.py": "def f(x):\n    return x\n",
+        "workbench/readout/parts/bit.py": "def f(x):\n    return x\n",
+        "workbench/coordinator/outside.py": 'def f(x):\n    print(f"{x}")\n',
+    }
+    _plant(tmp_path, files)
+    # A *directory* whose name matches `*.py`: `glob` yields it, and only `is_file()` drops it.
+    (tmp_path / "workbench/cli/adirectory.py").mkdir()
+
+    assert [path.relative_to(tmp_path).as_posix() for path in _targets(tmp_path)] == [
+        "workbench/cli/top.py",
+        "workbench/cli/views/show.py",
+        "workbench/readout/parts/bit.py",
+        "workbench/readout/top.py",
+    ]
