@@ -137,8 +137,10 @@ def _targets(root: Path) -> list[Path]:
     `_sweep_gaps`' sabotages (#83). (This said "`rglob`" until #88. The calls are `glob` with an
     explicit `**` -- the same walk under a different name, but the name was wrong.)
 
-    `*.py` keeps `exam_coverage.txt` out -- a real non-`.py` file in a swept package, which is
-    why that part of the walk is held by four existing tests. **Both of the filters below are
+    `*.py` keeps `exam_coverage.txt` out -- a real non-`.py` file in a swept package. Four
+    existing tests fail if it stops doing so, but only incidentally: they raise `SyntaxError` out
+    of `ast.parse` on that file rather than asserting the rule. #88's `notes.txt` plant is what
+    asserts it. **Both of the filters below are
     defensive**, and neither removes anything from the real tree (17 paths before and after each):
     a real `__pycache__` holds `.pyc` and never `.py`, so nothing CPython produces reaches the
     `__pycache__` filter, and `glob` only yields a *directory* matching `*.py` if someone creates
@@ -883,15 +885,28 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
       filter tests the whole path's `parts`. Recorded because an earlier draft gave the placement
       a reason it does not have.
     - A non-`.py` file is not a target, and neither is a module outside `cli/` and `readout/`.
-      **This one was not unheld**, and a previous draft of this docstring said it was. Measured on
-      `main` by the #91 review and re-measured here: widening both globs to `**/*` fails **4**
-      pre-existing tests and widening them to `workbench/**/*.py` fails **5**, because
-      `workbench/cli/exam_coverage.txt` is a real non-`.py` file inside a swept package, so `*.py`
-      does remove something from the real tree. It is pinned here so that *this* test sees it too,
-      which is what makes the two plants load-bearing **within this test**: per the #91 review,
-      `notes.txt` is the only plant making this test catch a glob narrowed to `*`, and
-      `coordinator/outside.py` the only one making it catch a glob widened to
-      `workbench/**/*.py`.
+      **Neither was unheld**, and a previous draft of this docstring said both were. But the two
+      halves are held *differently*, which is the distinction that matters in this module, and the
+      #91 review had to read the failure messages rather than the counts to see it:
+
+      The **outside-package** half is held deliberately -- widening both globs to
+      `workbench/**/*.py` fails **5** pre-existing tests, and both `_sweep_gaps` sabotages fail by
+      assertion (`AssertionError: [] == ['workbench/exporter/dump.py']`) against a planted tree.
+
+      The **extension** half is held only incidentally. Widening both globs to `**/*` fails **4**
+      pre-existing tests, and all four are `SyntaxError: invalid syntax` out of `ast.parse` on
+      line 4 of `workbench/cli/exam_coverage.txt`: the sweep *crashes* on a non-Python file in a
+      swept package. **No test asserts the extension rule.** Delete that data file, or make
+      `_scan` tolerant of a parse failure, and all four go green. "Held" everywhere else in this
+      module means a test asserts it, and a guard that fires only because something unrelated
+      crashes is the nearest cousin of one that cannot fire -- so this is the half most worth
+      pinning here, and it is `notes.txt` that pins it.
+
+      Both plants are load-bearing **within this test**, per the #91 review: `notes.txt` is the
+      only plant making this test catch a glob widened to `**/*`, and `coordinator/outside.py` the
+      only one making it catch a glob widened to `workbench/**/*.py`. (That first mutation was
+      called "narrowed to `*`" in the #91 review and in an earlier draft here. It is a
+      widening -- `*` matches more than `*.py`, not less.)
 
     The exact sorted list rather than a set, so the order `_scan_repo` walks in is pinned as well.
     """
