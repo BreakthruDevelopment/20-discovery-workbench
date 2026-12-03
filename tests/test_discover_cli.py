@@ -649,11 +649,14 @@ def test_each_report_guard_caps_at_its_own_limit_not_the_default(
         key, _, value = bodies[0].partition(": ")
         rendered = key if site == "unread-key" else value
 
+    # The precondition, and it goes *first* because that is the only position in which it can
+    # fire. Below the equality it is unreachable-when-false: `_one_line` appends the `…` only on
+    # its truncation branch, so `rendered == "x" * cap + "…"` already entails a longer-than-cap
+    # input, and the equality fails first on a shortened filler. Two earlier attempts at this one
+    # line were both measured in the #84 review to have no discriminating power at all --
+    # `len(rendered) == cap + 1`, implied by the equality, and then this same assertion placed
+    # below it. Here it is reachable, and it buys a precise diagnosis ("the filler no longer
+    # exceeds the cap") in place of a 300-character string diff.
+    assert len(long) > cap, (site, cap, len(long))
     # Truncated to this site's cap, with the ellipsis, and so NOT to the 600-char default.
     assert rendered == "x" * cap + "…", (site, len(rendered))
-    # Not `len(rendered) == cap + 1`, which the equality above already fixes -- it was measured in
-    # the #84 review to have zero discriminating power, deletable with every tally unchanged, the
-    # defect class this file's neighbours exist to catch. This one the equality does not imply:
-    # that the input was long enough for the cap to have anything to do, so the case cannot
-    # quietly become a test of a short string passing through untouched.
-    assert len(long) > cap
