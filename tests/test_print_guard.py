@@ -79,8 +79,7 @@ GUARDS = frozenset({"safe_token", "one_line", "_one_line", "_token"})
 #: **Adding a row here is the point.** It cannot be done without editing this file, so a new
 #: exception arrives as a test diff with a reason in it rather than as an unguarded print nobody
 #: notices. `test_the_unguarded_set_is_exactly_the_allowed_table` fails if a row stops matching,
-#: so the table
-#: cannot quietly outlive the code it excuses.
+#: so the table cannot quietly outlive the code it excuses.
 ALLOWED: dict[tuple[str, str, str], str] = {
     (
         "workbench/cli/coverage.py",
@@ -248,10 +247,12 @@ def _scan_repo() -> Scan:
 #: detector never reaches it; a row there would be invented. Adding a row is the point: it arrives
 #: as a diff with a reason.
 #:
-#: Two guarantees in `test_every_writer_is_swept` are **latent while the table is empty** -- the
-#: reason bar, and that a row still names a live writer -- so each is held by a mutation rather
-#: than by today's run: adding a row with `""` fails the bar, and a row for a module that does not
-#: write fails the liveness check. What keeps the *detector* honest is separate and live today:
+#: **Three** guarantees in `test_every_writer_is_swept` are **latent while the table is empty**:
+#: the reason bar, the bound below, and that a row still excuses something. Each is deletable
+#: today with the module green, so each is held by a mutation rather than by a run: a row with
+#: `""` fails the bar, a row naming a module that is not an unswept writer fails the liveness
+#: check, and a bound below the row count fails that. (The bound is doubly latent -- it also
+#: cannot fail at one to three rows.) What keeps the *detector* honest is separate and live today:
 #: `test_the_writer_detector_names_new_modules` and `test_the_writer_detector_reads_the_repo`.
 WRITERS_OUT_OF_SCOPE: dict[str, str] = {}
 
@@ -590,24 +591,34 @@ def test_every_writer_is_swept() -> None:
 
     Every module under `workbench/` that prints, touches `sys.stdout`/`sys.stderr` or is named
     `render*` must be in `_targets()` or in `WRITERS_OUT_OF_SCOPE` with a reason -- a reason that
-    meets the bar, on a row that still names a live writer, in a table under its bound.
+    meets the bar, on a row that still excuses an unswept writer, in a table under its bound.
     """
     assert len(WRITERS_OUT_OF_SCOPE) <= WRITERS_OUT_OF_SCOPE_MAX, sorted(WRITERS_OUT_OF_SCOPE)
     for name, reason in WRITERS_OUT_OF_SCOPE.items():
         assert len(reason) >= 40, (name, reason)
         assert reason.strip().endswith("."), (name, reason)
+        # The "as above" clause too, or "the same bar as `ALLOWED`" is one assertion short.
+        assert not reason.strip().lower().startswith("as "), (name, reason)
 
-    # A row that outlives the module it excuses, or whose module stops writing, is the table
-    # quietly growing stale -- the same failure `ALLOWED`'s equality test closes one level up.
-    # Latent while the table is empty; live on the first row.
-    stale = sorted(set(WRITERS_OUT_OF_SCOPE) - set(_writers(ROOT)))
+    # The excusable set is the writers the sweep does *not* already cover. Subtracting only the
+    # detected writers would leave the realistic drift path open: a row added for a new package,
+    # `_targets()` later extended to cover it, and the row lives on excusing a module that is
+    # swept anyway. Measured in the #80 re-review -- a row for `cli/demo.py`, a live writer
+    # already inside `_targets()`, left the module at 25 passed.
+    #
+    # The relation refuses one arguably-legitimate row: a documentary one for a writer
+    # `_writers` cannot see (`import sys as s`). That row is inert either way, and its home is
+    # `_writers`' own "what it cannot see" docstring, not a table of sweep exemptions.
+    swept = {path.relative_to(ROOT).as_posix() for path in _targets()}
+    excusable = set(_writers(ROOT)) - swept
+
+    stale = sorted(set(WRITERS_OUT_OF_SCOPE) - excusable)
     assert not stale, (
-        "WRITERS_OUT_OF_SCOPE excuses modules that no longer write output (or no longer exist); "
-        f"drop the row: {stale}"
+        "WRITERS_OUT_OF_SCOPE rows that excuse nothing -- the module no longer writes output, no "
+        f"longer exists, or is already swept by `_targets()`; drop the row: {stale}"
     )
 
-    swept = {path.relative_to(ROOT).as_posix() for path in _targets()}
-    missing = sorted(set(_writers(ROOT)) - swept - set(WRITERS_OUT_OF_SCOPE))
+    missing = sorted(excusable - set(WRITERS_OUT_OF_SCOPE))
     assert not missing, (
         "modules that write output but are not swept by test_print_guard -- they are outside "
         "`_targets()`; extend it, or add them to WRITERS_OUT_OF_SCOPE with a reason: "
