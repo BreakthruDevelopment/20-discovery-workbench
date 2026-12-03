@@ -660,3 +660,76 @@ def test_each_report_guard_caps_at_its_own_limit_not_the_default(
     assert len(long) > cap, (site, cap, len(long))
     # Truncated to this site's cap, with the ellipsis, and so NOT to the 600-char default.
     assert rendered == "x" * cap + "…", (site, len(rendered))
+
+
+def test_the_engagement_id_is_capped_at_128_not_safe_tokens_64_default(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#72 pinned that the `engagement:` line's guard *flattens* and is non-empty; nothing pinned
+    that it caps at **128**. Measured in the #84 review and again at the head of this branch:
+    dropping `limit=128`, so the call falls back to `safe_token`'s 64-character default, leaves the
+    suite at 521 passed, 3 skipped -- green (#85). Same shape #82 closed for the three `_one_line`
+    sites, still open at the one `safe_token` site, and it is the line this file's neighbouring
+    docstring calls "the one piece of output this app exists to make unburiable".
+
+    Why the cap is worth a test rather than a comment: `safe_token` cuts with **no ellipsis**
+    (`readout/text.py`, `return cleaned[:limit]`), so a shortened engagement id is
+    indistinguishable from a short one -- the silent-truncation problem the `_report` comment
+    argues about at the `unread` key, where `safe_token`'s 64 cut the `DocId` digest that
+    `core/sources.py` says restores injectivity.
+
+    **One assertion carries the cap, deliberately.** The issue asked for the rendered token to be
+    asserted "exactly 128 and not 64", but a separate `len(rendered) != 64` -- or a separate
+    `len(rendered) == 128` -- is *implied* by the equality below once the precondition holds, so it
+    would be deletable with this test still failing under the mutation. That is precisely the
+    vacuous-assertion defect the #84 review caught twice on one line in #82, and the equality
+    distinguishes the two caps on its own: under the 64-char default `rendered` is 64 characters
+    and the comparison fails. The lengths go in the assertion *message* instead, which buys the
+    precise diagnosis without an assertion that cannot fail.
+
+    The filler keeps a legible `acme-` marker ahead of one unbroken run of a repeated printable
+    character: the run means neither the `isspace()` filter nor the `isprintable()` filter can
+    shorten it, so only the cap decides the rendered length, and the marker means the comparison
+    also pins that the **head** is kept -- an all-`x` filler could not tell a prefix cut from a
+    suffix cut.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun
+
+    cap = 128
+    long = "acme-" + "x" * 200
+    # The precondition, and it goes *first* because that is the only position in which it can
+    # fire: it pins that the input is long enough for the cap to have anything to do, so this
+    # case cannot quietly become a test of a short string passing through untouched. Unlike the
+    # `_one_line` sites in the test above, the equality below does **not** imply it -- `safe_token`
+    # appends nothing on its truncation branch, so an input of exactly 128 characters renders
+    # identically to a truncated one. Below the equality it would still be unreachable-when-false,
+    # because a shortened filler fails the equality first.
+    assert len(long) > cap, (cap, len(long))
+
+    _report(
+        DiscoveryRun(
+            engagement_id=long,
+            strategy_note="plan",
+            questions=(),
+            outcomes=(),
+            claims=(),
+            dropped=(),
+            replanned=False,
+            source_documents=(),
+        )
+    )
+    out = capsys.readouterr().out
+
+    prefix = "engagement: "
+    lines = [line for line in out.splitlines() if line.startswith(prefix)]
+    # Exactly one, as a list rather than `next(...)`: a vanished line then fails here readably
+    # instead of raising `StopIteration`, and a second `engagement:` line -- the forgery #72 pins,
+    # which a 205-character id is a plausible vehicle for -- is a failure here too rather than
+    # silently picking the first.
+    assert len(lines) == 1, lines
+    rendered = lines[0].split(prefix, 1)[1]
+
+    # Truncated to 128, head kept, and with no ellipsis -- so NOT to `safe_token`'s 64-char
+    # default, and not to the 600 of `_one_line`, which is not the guard at this site.
+    assert rendered == long[:cap], (len(rendered), cap)
