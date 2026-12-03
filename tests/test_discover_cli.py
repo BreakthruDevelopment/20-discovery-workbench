@@ -573,3 +573,81 @@ def test_a_dropped_question_reason_cannot_forge_a_gap_line_or_carry_a_control_ch
     assert [c for c in out if c != "\n" and not c.isprintable()] == []
     assert "\r" not in out
     assert out.count("\n") == len(lines)
+
+
+@pytest.mark.parametrize(
+    ("site", "cap"),
+    [("unread-key", 256), ("unread-value", 300), ("dropped-reason", 300)],
+)
+def test_each_report_guard_caps_at_its_own_limit_not_the_default(
+    site: str, cap: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#79 pinned that the three `_report` guards *flatten*; nothing pinned that they **cap**.
+
+    Measured in the #79 review: dropping `limit=` from all three -- so each falls back to
+    `_one_line`'s 600-character default -- left the suite at 515 passed. The cap half of each
+    guard was then in exactly the position the whole of them was in before #79, one level in
+    (#82).
+
+    Each site is asserted against **its own** cap rather than a shared one, because the three
+    differ (256 at the `unread` key, 300 at both reasons) and all three differ from the 600
+    default: a single shared assertion could not tell a site that lost its `limit=` from one that
+    kept it. The `…` is asserted too -- a silent cut is exactly what the `_report` comment objects
+    to in `safe_token`, which drops the `DocId` digest with no ellipsis.
+
+    The filler is a single run of one repeated printable character, so `_one_line`'s flatten step
+    cannot shorten it and the only thing deciding the rendered length is the cap.
+    """
+    from workbench.cli.discover import _report
+    from workbench.coordinator.coordinator import DiscoveryRun, DroppedQuestion, SubagentOutcome
+
+    long = "x" * (cap + 50)
+    outcomes: tuple[SubagentOutcome, ...] = ()
+    dropped: tuple[DroppedQuestion, ...] = ()
+    if site == "dropped-reason":
+        dropped = (DroppedQuestion(text="q", reason=long),)
+    else:
+        unread = {long: "boom"} if site == "unread-key" else {"doc-1": long}
+        outcomes = (
+            SubagentOutcome(
+                question_id="q1",
+                seq=1,
+                specialist="process",
+                state="ok",
+                turns=1,
+                tokens=1,
+                unread=unread,
+            ),
+        )
+    _report(
+        DiscoveryRun(
+            engagement_id="acme-p2p",
+            strategy_note="plan",
+            questions=(),
+            outcomes=outcomes,
+            claims=(),
+            dropped=dropped,
+            replanned=False,
+            source_documents=(),
+        )
+    )
+    out = capsys.readouterr().out
+
+    if site == "dropped-reason":
+        rendered = next(
+            line.split("  DROPPED question: ", 1)[1]
+            for line in out.splitlines()
+            if line.startswith("  DROPPED question:")
+        )
+    else:
+        body = next(
+            line.split("      unread ", 1)[1]
+            for line in out.splitlines()
+            if line.startswith("      unread ")
+        )
+        key, _, value = body.partition(": ")
+        rendered = key if site == "unread-key" else value
+
+    # Truncated to this site's cap, with the ellipsis, and so NOT to the 600-char default.
+    assert rendered == "x" * cap + "…", (site, len(rendered))
+    assert len(rendered) == cap + 1
