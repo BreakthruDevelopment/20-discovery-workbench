@@ -896,11 +896,17 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
       The **extension** half is held only incidentally. Widening both globs to `**/*` fails **4**
       pre-existing tests, and all four are `SyntaxError: invalid syntax` out of `ast.parse` on
       line 4 of `workbench/cli/exam_coverage.txt`: the sweep *crashes* on a non-Python file in a
-      swept package. **No test asserts the extension rule.** Delete that data file, or make
-      `_scan` tolerant of a parse failure, and all four go green. "Held" everywhere else in this
-      module means a test asserts it, and a guard that fires only because something unrelated
-      crashes is the nearest cousin of one that cannot fire -- so this is the half most worth
-      pinning here, and it is `notes.txt` that pins it.
+      swept package. **No test asserts the extension rule.** Delete that data file and all four go
+      green (33 passed) -- and the hold does not even come from one place: making `_scan` tolerant
+      of a parse failure leaves `test_f_strings_are_the_only_interpolation_idiom` still failing,
+      because it loops `_targets(ROOT)` and runs its **own** `ast.parse`, never going through
+      `_scan`. Two independent crash sites, and that survivor fails on a `SyntaxError` too, not an
+      assertion. (An earlier draft of this sentence said a tolerant `_scan` turned all four green;
+      the #91 review measured 1 failed, 32 passed. The error flattered the old code, and the
+      correction makes this paragraph's point stronger rather than weaker.) "Held" everywhere else
+      in this module means a test asserts it, and a guard that fires only because something
+      unrelated crashes is the nearest cousin of one that cannot fire -- so this is the half most
+      worth pinning here, and it is `notes.txt` that pins it.
 
       Both plants are load-bearing **within this test**, per the #91 review: `notes.txt` is the
       only plant making this test catch a glob widened to `**/*`, and `coordinator/outside.py` the
