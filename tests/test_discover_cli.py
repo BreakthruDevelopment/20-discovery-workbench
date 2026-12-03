@@ -698,13 +698,23 @@ def test_the_engagement_id_is_capped_at_128_not_safe_tokens_64_default(
 
     cap = 128
     long = "acme-" + "x" * 200
-    # The precondition, and it goes *first* because that is the only position in which it can
-    # fire: it pins that the input is long enough for the cap to have anything to do, so this
-    # case cannot quietly become a test of a short string passing through untouched. Unlike the
-    # `_one_line` sites in the test above, the equality below does **not** imply it -- `safe_token`
-    # appends nothing on its truncation branch, so an input of exactly 128 characters renders
-    # identically to a truncated one. Below the equality it would still be unreachable-when-false,
-    # because a shortened filler fails the equality first.
+    # The precondition: it pins that the input is long enough for the cap to have anything to do,
+    # so this case cannot quietly become a test of a short string passing through untouched.
+    #
+    # It is load-bearing, and the equality below does **not** imply it -- `safe_token` appends
+    # nothing on its truncation branch, so for a filler shorter than the cap `long[:cap]` *is*
+    # `long`, and the equality passes. Measured in the #86 review and confirmed here: delete this
+    # line and a 55-character filler gives 1 passed, as does one of exactly 128.
+    #
+    # Placed first for the diagnosis, NOT because this is the only position in which it can fire.
+    # An earlier draft of this comment claimed both that and "a shortened filler fails the
+    # equality first"; the #86 review measured both false -- moved below the equality it fires
+    # identically, `AssertionError: (128, 55)`. That reasoning is true of the three `_one_line`
+    # sites in the test above, where the appended `…` does make a short input fail the equality
+    # first, and it was carried here by copy from them. The #84 re-review's conclusion about
+    # placement is about those sites and does not transfer to this one. Recorded plainly: the
+    # false-claim-in-a-comment defect this file's neighbours exist to catch, caught again by
+    # review and not by me.
     assert len(long) > cap, (cap, len(long))
 
     _report(
@@ -724,9 +734,15 @@ def test_the_engagement_id_is_capped_at_128_not_safe_tokens_64_default(
     prefix = "engagement: "
     lines = [line for line in out.splitlines() if line.startswith(prefix)]
     # Exactly one, as a list rather than `next(...)`: a vanished line then fails here readably
-    # instead of raising `StopIteration`, and a second `engagement:` line -- the forgery #72 pins,
-    # which a 205-character id is a plausible vehicle for -- is a failure here too rather than
-    # silently picking the first.
+    # instead of raising `StopIteration`, and a second `engagement:` line is a failure here too
+    # rather than silently picking the first.
+    #
+    # This is not the forgery #72 pins, and an earlier draft said it was: this case's filler is
+    # one unbroken run of printable non-space characters by construction, so it can forge no
+    # line, and the #86 review measured `lines` still at 1 with the guard removed from the site
+    # entirely. What this assertion actually holds is the production side -- it is the only
+    # assertion here that catches the `engagement:` line being printed twice (measured: printing
+    # it twice fails, and fails nothing else in this test).
     assert len(lines) == 1, lines
     rendered = lines[0].split(prefix, 1)[1]
 
