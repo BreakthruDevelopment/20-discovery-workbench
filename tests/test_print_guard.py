@@ -1100,17 +1100,19 @@ def test_every_parse_of_a_swept_file_goes_through_the_parse_helper() -> None:
     `test_f_strings_are_the_only_interpolation_idiom`; adding a new file-parsing helper that parses
     directly. A detector that found nothing fails it too -- the expected list is non-empty.
 
-    **What it cannot see**, stated rather than implied, all three measured in the #93 review with
-    every gate still green: `compile(source, relative, "exec", ast.PyCF_ONLY_AST)`, which is the
-    same parse under another name; `import ast as astmod` then `astmod.parse`; and
+    **What it cannot see**, stated rather than implied -- four spellings, each measured in a #93
+    review with every gate still green: `compile(source, relative, "exec", ast.PyCF_ONLY_AST)`,
+    which is the same parse under another name; `import ast as astmod` then `astmod.parse`; and
     `from ast import parse` then a bare `parse(...)` -- that last only when the import sits in
     isort order, since otherwise ruff's `I001` catches it, which is luck rather than a guard. A
     fourth, from the re-review: a module-level or local alias, `_p = ast.parse` then `_p(source)`.
     (`getattr(ast, "parse")(source)` is *not* a gap, but only because ruff's `B009` refuses it.) The
     detector matches `ast.parse` by name, exactly the limitation `GUARDS` and `_writers` have one
     level up. Widening it to every plausible spelling would trade a readable rule for a
-    not-quite-complete one; what holds here is that a reviewer who sees any of those three in a
-    diff knows this test is the thing being routed around.
+    not-quite-complete one; what holds here is that a reviewer who sees any of those four in a
+    diff knows this test is the thing being routed around. A fifth, `_n = "parse"` then
+    `getattr(ast, _n)(source)`, is the same alias gap wearing `getattr`: `B009` fires only on a
+    constant attribute.
     """
     source = Path(__file__).read_text(encoding="utf-8")
     tree = _parse(source, Path(__file__).name)
