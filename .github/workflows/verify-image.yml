@@ -22,6 +22,12 @@
 # cannot fail nine times (#28, #39, #56, #83, #92's two parse sites, and the four in the
 # 2026-12-02 audit), which is why that control is first and not a footnote.
 #
+# What it does **not** read, so nobody reads more into a green than is there: the index only --
+# never the arm64 child manifest, its config or its layers, all of which `crane copy` pulls. That
+# is enough for the question asked, because GHCR visibility is a property of the *package*, not of
+# a blob; a corrupt or garbage-collected layer under a readable index would still pass here. Same
+# limit as app 18's.
+#
 # Ported from `18-procure-to-pay/.github/workflows/verify-image.yml` per
 # 20-discovery-workbench#90, keeping its two load-bearing properties: the anonymous token, and the
 # negative control before the real pull.
@@ -133,15 +139,26 @@ jobs:
           # everything and the pull below would be green for no reason. This runs first so that a
           # job which cannot fail never reports a pass.
           #
-          # What it cannot tell apart, said plainly: "the registry refused this tag" and "we could
-          # not ask the registry at all" both read as a refusal here, so a dead token endpoint
-          # makes the control *pass* for the wrong reason. That is safe only because the real pull
-          # below then fails on the same outage, and names it -- the job cannot go green on it. A
-          # control that passed vacuously and let a green result through would be the thing this
-          # repo keeps finding.
+          # `fetch` returns non-zero for two different facts -- "the registry refused this tag"
+          # and "we could not ask the registry at all" -- and only the first says anything about
+          # this package. A sustained outage fails the real pull below too, so the job could not
+          # go green on one; but a *transient* one, down for the control's call and up for the
+          # next, would have let a green result through. So the phase is checked straight after,
+          # and the control passes only on a refusal it actually heard.
           if served=$(fetch "sha-0000000" 2>/dev/null); then
             echo "::error::a tag that cannot exist was served, so this job proves nothing"
             printf '%s' "$served" | head -c 400
+            exit 1
+          fi
+          # ...and it refused it for the right reason. Without this, a token endpoint that is
+          # down for *only this call* makes the control pass vacuously and the job go green on a
+          # real tag moments later -- the #94 review's finding, and the overstatement it caught in
+          # a comment above, which claimed the job "cannot go green" on an outage. The phase file
+          # knows: `manifest` means the request was made and the registry answered no, which is
+          # the only refusal that says anything about this package.
+          if [ "$(cat "$phase")" != manifest ]; then
+            echo "::error::the negative control never reached the manifest request, so its"
+            echo "refusal proves nothing about ghcr.io/${REPO}. Re-run the job."
             exit 1
           fi
           echo "negative control: a nonexistent tag is refused, as it must be"

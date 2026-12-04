@@ -84,6 +84,14 @@ STUB_CURL = """#!/bin/bash
 url="${@: -1}"
 if [[ "$url" == *"/token?"* ]]; then
   [[ "${AUTH_ENDPOINT_DOWN:-}" == 1 ]] && exit 22
+  # Down for the first N calls only: the transient outage that made the negative control pass
+  # vacuously before the phase check was added.
+  if [[ -n "${AUTH_FAILS_FIRST:-}${AUTH_FAILS_AFTER:-}" && -n "${COUNTER_FILE:-}" ]]; then
+    seen=$(cat "$COUNTER_FILE" 2>/dev/null || echo 0)
+    echo $((seen + 1)) > "$COUNTER_FILE"
+    [[ -n "${AUTH_FAILS_FIRST:-}" && $seen -lt ${AUTH_FAILS_FIRST} ]] && exit 22
+    [[ -n "${AUTH_FAILS_AFTER:-}" && $seen -ge ${AUTH_FAILS_AFTER} ]] && exit 22
+  fi
   echo '{"token":"anon-xyz"}'
   exit 0
 fi
@@ -142,6 +150,8 @@ def _run(tmp_path: Path, *, tag: str = "", **registry: str) -> subprocess.Comple
     stub.write_text(STUB_CURL, encoding="utf-8")
     stub.chmod(0o755)
 
+    counter = tmp_path / "auth_calls"
+    counter.write_text("0", encoding="utf-8")
     env_file = tmp_path / "github_env"
     env_file.write_text("", encoding="utf-8")
     summary = tmp_path / "summary"
@@ -153,6 +163,7 @@ def _run(tmp_path: Path, *, tag: str = "", **registry: str) -> subprocess.Comple
         "GITHUB_ENV": str(env_file),
         "GITHUB_STEP_SUMMARY": str(summary),
         "INPUT_TAG": tag,
+        "COUNTER_FILE": str(counter),
         **registry,
     }
 
@@ -221,15 +232,29 @@ def test_a_dead_token_endpoint_does_not_blame_the_package(tmp_path: Path) -> Non
     Measured there before this port: a dead token endpoint and a genuinely private package
     produced identical output, and the token case showed no `curl` error at all, because
     `jq -er` swallows it. Sending someone to Package settings to fix a network outage is the kind
-    of wrong answer a green-looking check produces, so the phase is recorded and asserted here.
+    of wrong answer a green-looking check produces, so the phase is recorded.
+
+    **Two cases, because the phase is read twice and both readings must be honest.** A *sustained*
+    outage is caught by the control's phase check, before the real tag is ever asked for; an
+    outage that begins *after* the control succeeded reaches the real pull's own token branch.
+    Before the phase check existed only the second was reachable, and asserting the second alone
+    would now be asserting a branch the first case never enters -- which is how a message rots.
+    Neither may mention visibility.
     """
-    outage = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_ENDPOINT_DOWN="1")
-    assert outage.returncode != 0
-    assert "no anonymous pull token could be obtained" in outage.stderr
-    assert "Change visibility" not in outage.stderr, (
+    sustained = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_ENDPOINT_DOWN="1")
+    assert sustained.returncode != 0
+    assert "never reached the manifest request" in sustained.stdout
+    assert "Change visibility" not in sustained.stdout + sustained.stderr
+
+    after_the_control = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_FAILS_AFTER="1"
+    )
+    assert after_the_control.returncode != 0
+    assert "no anonymous pull token could be obtained" in after_the_control.stderr
+    assert "Change visibility" not in after_the_control.stderr, (
         "a token outage must not be reported as a package-visibility problem"
     )
-    assert "Do NOT change the package's visibility" in outage.stderr
+    assert "Do NOT change the package's visibility" in after_the_control.stderr
 
 
 def test_an_image_without_arm64_fails_even_though_it_pulls(tmp_path: Path) -> None:
@@ -304,17 +329,37 @@ def test_the_workflow_asks_for_no_permissions_and_carries_no_credential() -> Non
     assert re.search(r"^permissions: \{\}$", directives, re.MULTILINE), (
         "the job must request no permissions, or it is not testing the deployer's path"
     )
+    # **One** `permissions:` key in the file. The #94 review showed the two halves of a silent
+    # regression: a job-level `permissions:` block overrides the workflow default, so the
+    # workflow-level `permissions: {}` above can stay exactly as written while the job is handed
+    # `packages: read`. That plus a `-u` on the token curl restores `publish.yml`'s authenticated
+    # non-check -- the precise hole this workflow exists to fill -- and neither half was caught.
+    assert directives.count("permissions:") == 1, (
+        "a second `permissions:` key means a job-level override, which can re-grant what the "
+        "workflow-level `permissions: {}` gives up"
+    )
     for credential in (
         "secrets.",
         "GITHUB_TOKEN",
-        "packages: read",
-        "packages: write",
+        # `github.token` is the same token under the expression name, and was the other half of
+        # that regression: it is not a secret, so a credential list of secrets alone misses it.
+        "github.token",
+        "github.actor",
         "docker/login-action",
+        # A credential reaching `curl` directly, rather than through an action.
+        "-u ",
+        "--user",
+        "netrc",
     ):
         assert credential not in directives, (
             f"{credential!r} would make this an authenticated pull, which is the hole this "
             "workflow exists to fill rather than repeat"
         )
+    # Whitespace-tolerant, because `packages:  read` with two spaces is the same grant and the
+    # literal string missed it.
+    assert not re.search(r"packages:\s*(read|write)", directives), (
+        "a `packages` scope would authenticate the pull this job exists to make anonymously"
+    )
     # The comment stripper has to be the reason, not an empty string: a `_directives()` that
     # returned nothing would satisfy every assertion above it.
     assert "jobs:" in directives and "ghcr.io/token" in directives
@@ -331,3 +376,67 @@ def test_the_control_runs_before_the_pull_in_the_shipped_script() -> None:
     control = pull.index("a tag that cannot exist was served")
     real = pull.index('fetch "${TAG}"')
     assert control < real, "the negative control must run before the real pull"
+
+
+def test_a_control_that_never_reached_the_registry_is_not_a_refusal(tmp_path: Path) -> None:
+    """A *transient* token outage used to let the job go green (#94 review).
+
+    `fetch` returns non-zero both when the registry refuses a tag and when it could not be asked
+    at all, and only the first says anything about this package. A sustained outage fails the real
+    pull too, so the job could not go green on one -- but down for the control's call and up for
+    the next, the control passed vacuously and the real tag then read fine. The phase check after
+    the control closes it: `manifest` means the request was made and the answer was no.
+
+    Mutation: deleting that check returns this to 0, a green job on a control that proved nothing.
+    """
+    transient = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_FAILS_FIRST="1")
+    assert transient.returncode != 0, transient.stdout + transient.stderr
+    assert "never reached the manifest request" in transient.stdout
+    # And the real pull is not reported: the job stopped at the control.
+    assert "platforms:" not in transient.stdout
+
+
+def test_the_arm64_requirement_is_the_whole_platform_not_the_substring(tmp_path: Path) -> None:
+    """`windows/arm64` is an arm64 the deploy cannot use, and `*"arm64"*` would accept it.
+
+    From the #94 review: the shipped `*" linux/arm64 "*)` is correct, but only the `arm64` half of
+    it was pinned -- loosening it to `*"arm64"*)` passed everything. `crane copy --platform
+    linux/arm64` wants that exact platform, so the test now asks for a wrong-OS arm64.
+    """
+    wrong_os = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_PLATFORMS="windows/arm64"
+    )
+    assert wrong_os.returncode != 0
+    assert "no linux/arm64 manifest" in wrong_os.stdout
+    assert "found: windows/arm64" in wrong_os.stdout
+
+
+def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
+    """Second-order, and the #94 review was right that it is worth a few lines.
+
+    Every behavioural test above runs through `_fence` and `FORBIDDEN`, and the no-credential test
+    reads `_directives()`. An empty `FORBIDDEN`, a `_fence` that returns at once, or a
+    `_directives()` whose comment filter became `"#" in line` would all leave the file green while
+    removing what it checks. The first two are pinned by their own emptiness; the third by the
+    property its docstring claims -- full-line comments only.
+    """
+    assert len(FORBIDDEN) >= 8, "the fence's denylist has been emptied"
+    for command in ("rm", "chmod", "apt-get"):
+        assert command in FORBIDDEN
+
+    # `_fence` has to refuse something, or it is a no-op that every caller passes through.
+    try:
+        _fence("echo hello; rm -rf /\n")
+    except AssertionError:
+        pass
+    else:  # pragma: no cover - only reached if the fence stops fencing
+        raise AssertionError("_fence accepted a script that does not start by failing closed")
+
+    # A full-line comment goes; a line carrying a trailing comment stays, credential and all.
+    # `"#" in line` would drop the second, which is how a smuggled credential would hide.
+    stripped = _directives()
+    assert "# The one thing `publish.yml` cannot tell us" not in stripped
+    assert "ghcr.io/token?scope=repository:${REPO}:pull&service=ghcr.io" in stripped
+    assert "fetch() { # $1 = tag or digest" in stripped, (
+        "a line with a trailing comment was dropped, so a credential could hide behind one"
+    )
