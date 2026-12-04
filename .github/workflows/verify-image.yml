@@ -1,0 +1,253 @@
+# The one thing `publish.yml` cannot tell us, and the one thing the deploy depends on.
+#
+# `publish.yml`'s `imagetools inspect` runs in the job that has just authenticated with
+# `GITHUB_TOKEN` (`docker/login-action` at lines 90-94, inspect at line 102), so a **private**
+# package inspects perfectly there. The deployer has no such token. In
+# `30-apps-infra/deploy/aws.sh`, `crane auth login` authenticates to **ECR**, the copy's
+# destination (line 317) -- the *source* pull from GHCR carries no credential at all. Then
+# `crane copy --platform linux/arm64` (line 320) runs *before* the untargeted `guarded_apply`
+# (line 324), under `set -euo pipefail`, so a private, missing or wrong-architecture image aborts
+# the deploy **before the apply** and stalls **every AWS app** rather than only this one, with the
+# error visible solely in that account's CloudWatch and Parameter Store.
+#
+# A new GHCR package is private until someone changes it by hand (`ai-dev-os/runbooks/daily.md`),
+# and nothing in either repo noticed: `30-apps-infra` runs no AWS plan and pulls no app image on a
+# pull request. So this job fetches the published manifest the way the deployer does -- over the
+# registry API, with an anonymous bearer token and no credentials of any kind -- and fails loudly,
+# with the remedy in the error, when it cannot.
+#
+# It asks both questions of itself. The negative control runs first: if inspecting a tag that
+# cannot exist ever succeeds, the registry is answering everything and the real check below proves
+# nothing, so the job fails instead of reporting a green pull. This repo has now found a check that
+# cannot fail nine times (#28, #39, #56, #83, #92's two parse sites, and the four in the
+# 2026-12-02 audit), which is why that control is first and not a footnote.
+#
+# What it does **not** read, so nobody reads more into a green than is there: the index only --
+# never the arm64 child manifest, its config or its layers, all of which `crane copy` pulls. That
+# is enough for the question asked, because GHCR visibility is a property of the *package*, not of
+# a blob; a corrupt or garbage-collected layer under a readable index would still pass here. Same
+# limit as app 18's.
+#
+# Ported from `18-procure-to-pay/.github/workflows/verify-image.yml` per
+# 20-discovery-workbench#90, keeping its two load-bearing properties: the anonymous token, and the
+# negative control before the real pull.
+name: Verify published image
+
+on:
+  workflow_run:
+    workflows: ["Publish image"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to verify, e.g. sha-4bbadef. Defaults to the commit that published."
+        required: false
+        type: string
+
+# No token is wanted. What actually makes the pull anonymous is the request itself -- an
+# `Authorization` header holding a token from `ghcr.io/token`, and nothing a runner can inject
+# into it -- so this line is the second lock rather than the first: it keeps a later edit from
+# handing this job a `packages: read` token it could then pass with, while the deployer, which has
+# no GHCR credential at all, still could not read the image.
+permissions: {}
+
+concurrency:
+  group: verify-image-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  anonymous-pull:
+    name: Anonymous pull
+    # A publish that failed has nothing to verify, and "verified" about it would be a lie.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+      PUBLISHED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Resolve the repository and tag
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY,,}"
+          if [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+          else
+            # `workflow_run` runs against the default branch, so `GITHUB_SHA` is not the commit
+            # that was published; the event carries that one.
+            sha="${PUBLISHED_SHA:-$GITHUB_SHA}"
+            tag="sha-${sha:0:7}"
+          fi
+          # A dispatch input is validated, not trusted: it reaches `$GITHUB_ENV`, where a newline
+          # would write an environment line of someone else's choosing for every step after this
+          # one. Only write-access accounts can dispatch, so this is a lock on a door inside the
+          # house -- which is the kind that turns a mistake into an error.
+          case "$tag" in
+            "" | *[!A-Za-z0-9._-]*)
+              echo "::error::tag '$tag' is not a plain tag: [A-Za-z0-9._-] only"
+              exit 1
+              ;;
+          esac
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "verifying ghcr.io/${repo}:${tag}"
+
+      # One step, one shell: `fetch` is called twice -- the control, then the real tag -- and a
+      # step boundary would mean two copies of the token dance, or a file to check out and source.
+      - name: Anonymous pull, negative control first
+        run: |
+          set -euo pipefail
+
+          # Exactly what `crane` does without credentials: an anonymous bearer token for a pull
+          # scope, then the manifest. No `docker login`, no `GITHUB_TOKEN`, no secrets --
+          # `permissions: {}` above means this job has none to leak into the request.
+          # One comma-joined `Accept`, as `crane` sends: four header lines leave which one a
+          # registry honours up to the registry, and a wrong choice there would read here as
+          # "private" and send someone to Package settings for nothing.
+          accept='application/vnd.oci.image.index.v1+json'
+          accept="${accept},application/vnd.docker.distribution.manifest.list.v2+json"
+          accept="${accept},application/vnd.oci.image.manifest.v1+json"
+          accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
+
+          # How far `fetch` got, and what it heard. App 18's port says a dead token endpoint "is
+          # a different fact with a different remedy" -- true, and its `|| return 1` does stop an
+          # empty bearer being sent, but the operator was still told to change the package's
+          # visibility. Measured with a stubbed registry: a dead token endpoint and a genuinely
+          # private package produced *identical* output, and the token case showed no curl error
+          # at all, because `jq -er` swallows it.
+          #
+          # **It records the reply, not the intention.** Two reviewers found the same defect in
+          # the first version of this file, which set the phase to `manifest` *before* the request:
+          # a manifest-leg timeout then read exactly like a 404, so a control that heard nothing
+          # passed and the job went green on the real tag moments later (measured: returncode 0,
+          # "a nonexistent tag is refused", `platforms: linux/amd64 linux/arm64`). A guard that
+          # cannot tell an answer from an attempt is a guard that cannot fail -- this repo's
+          # recurring defect, in the one place built to refuse it.
+          #
+          # So the manifest leg drops `-f` and reads `%{http_code}`: curl then exits non-zero only
+          # when there was no reply at all, and the status says what the reply was. `answered-404`
+          # is a refusal; `answered-503` is the registry having a bad day, which is not a statement
+          # about this package and must not be reported as one.
+          phase=$(mktemp)
+          body=$(mktemp)
+
+          fetch() { # $1 = tag or digest; prints the manifest, non-zero unless the answer was 2xx
+            local token status
+            printf 'token' > "$phase"
+            # `|| return 1` because this runs inside `if`, where `set -e` is off: without it a
+            # dead token endpoint reaches the manifest request as an empty bearer.
+            token=$(curl -fsS --max-time 30 \
+              "https://ghcr.io/token?scope=repository:${REPO}:pull&service=ghcr.io" \
+              | jq -er '.token') || return 1
+            [ -n "$token" ] || return 1
+            # `manifest-sent` until a reply arrives. If curl cannot get one, the phase stays here
+            # and every caller below treats it as "we did not hear", never as "it said no".
+            printf 'manifest-sent' > "$phase"
+            status=$(curl -sS --max-time 30 -o "$body" -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H "Accept: ${accept}" \
+              "https://ghcr.io/v2/${REPO}/manifests/$1") || return 1
+            printf 'answered-%s' "$status" > "$phase"
+            case "$status" in
+              2*) cat "$body" ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Can this check fail? If a tag that cannot exist is served, the registry is answering
+          # everything and the pull below would be green for no reason. This runs first so that a
+          # job which cannot fail never reports a pass.
+          #
+          # `fetch` returns non-zero for two different facts -- "the registry refused this tag"
+          # and "we could not ask the registry at all" -- and only the first says anything about
+          # this package. A sustained outage fails the real pull below too, so the job could not
+          # go green on one; but a *transient* one, down for the control's call and up for the
+          # next, would have let a green result through. So the phase is checked straight after,
+          # and the control passes only on a refusal it actually heard.
+          if served=$(fetch "sha-0000000" 2>/dev/null); then
+            echo "::error::a tag that cannot exist was served, so this job proves nothing"
+            printf '%s' "$served" | head -c 400
+            exit 1
+          fi
+          # ...and it refused it for the right reason. A 4xx is the registry saying no, which is
+          # the only refusal that says anything about this package. Anything else -- a token
+          # outage, no reply at all, a 5xx -- is this job failing to ask, and a control that
+          # cannot tell those apart passes on silence.
+          case "$(cat "$phase")" in
+            answered-4*) ;;
+            *)
+              echo "::error::the negative control did not hear a refusal (got"
+              echo "'$(cat "$phase")'), so it proves nothing about ghcr.io/${REPO} and the pull"
+              echo "below would be green for no reason. This is the registry or this runner's"
+              echo "network, not the package's visibility. Re-run the job."
+              exit 1
+              ;;
+          esac
+          echo "negative control: a nonexistent tag is refused, as it must be"
+
+          # Can it pass? Only if the real tag reads without credentials. The status is printed
+          # from the phase rather than from curl: dropping `-f` above is what lets a 404 be told
+          # from a timeout, and it also means curl says nothing on a 4xx, so `/tmp/pull.err` is
+          # empty and 401, 403 and 404 would otherwise read alike in the log (#94 review).
+          if ! manifest=$(fetch "${TAG}" 2>/tmp/pull.err); then
+            reached=$(cat "$phase")
+            if [ "$reached" = token ]; then
+              {
+                echo "::error::no anonymous pull token could be obtained from ghcr.io/token."
+                echo "This says nothing about ghcr.io/${REPO}:${TAG}: the request that would"
+                echo "have read it was never made. Do NOT change the package's visibility on"
+                echo "the strength of this -- re-run the job, and if it persists the registry"
+                echo "or this runner's network is the thing to look at."
+              } >&2
+            elif [ "$reached" = manifest-sent ]; then
+              {
+                echo "::error::ghcr.io answered nothing for ${REPO}:${TAG} -- the manifest"
+                echo "request got no reply at all (timeout or a dropped connection), so this"
+                echo "is not a statement about the package. Do NOT change the package's"
+                echo "visibility on the strength of this; re-run the job."
+              } >&2
+            elif [ "${reached#answered-5}" != "$reached" ]; then
+              {
+                echo "::error::ghcr.io returned ${reached#answered-} for ${REPO}:${TAG}."
+                echo "A 5xx is the registry failing, not this package being private. Do NOT"
+                echo "change the package's visibility on the strength of this; re-run the job."
+              } >&2
+            else
+              {
+                echo "::error::ghcr.io/${REPO}:${TAG} could not be read without credentials"
+                echo "(the registry answered ${reached#answered-})."
+                echo "If the package is private, make it public once -- the repository's"
+                echo "Packages -> package settings -> Change visibility -- then re-run this job."
+                echo "Until then the AWS deploy aborts at 'crane copy', before the apply, for"
+                echo "every app in apps.yaml and not only this one."
+              } >&2
+            fi
+            sed -e 's/^/    /' /tmp/pull.err >&2 || true
+            exit 1
+          fi
+
+          # And carries the architecture Lambda runs. A single plain manifest has no `.manifests`,
+          # so this is empty rather than wrong -- and empty has to fail, because
+          # `crane copy --platform linux/arm64` needs the index to choose from.
+          if ! platforms=$(printf '%s' "$manifest" | jq -r '
+            [ .manifests[]?
+              | select(.platform.os != "unknown")
+              | "\(.platform.os)/\(.platform.architecture)" ]
+            | unique | join(" ")'); then
+            echo "::error::ghcr.io/${REPO}:${TAG} answered something that is not a manifest"
+            printf '%s' "$manifest" | head -c 400
+            exit 1
+          fi
+          echo "platforms: ${platforms:-<none>}"
+          case " ${platforms} " in
+            *" linux/arm64 "*) ;;
+            *)
+              echo "::error::no linux/arm64 manifest in ghcr.io/${REPO}:${TAG} (found: ${platforms:-none})"
+              exit 1
+              ;;
+          esac
+
+          echo "### Anonymous pull of \`ghcr.io/${REPO}:${TAG}\` OK -- ${platforms}" \
+            >> "$GITHUB_STEP_SUMMARY"
