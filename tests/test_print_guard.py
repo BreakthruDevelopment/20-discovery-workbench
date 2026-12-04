@@ -185,14 +185,20 @@ def _parse(source: str, relative: str) -> ast.Module:
     stopped doing so was that the sweep **crashed**. Measured on `main` before this change, with
     both globs widened to `**/*`: 4 pre-existing tests failed and all 4 were
     `SyntaxError: invalid syntax` out of `ast.py`, not one assertion among them; and because the
-    sites were independent, making `_scan` tolerant left the f-string test failing anyway
-    (1 failed, 32 passed). A maintainer who fixed the obvious place got a confusing partial
-    result. Now there is one place to fix and one message to read.
+    sites were independent, making `_scan` tolerant did not even leave one survivor: re-measured
+    for the #93 review, **2 failed, 32 passed** -- the f-string test, which runs its own
+    `ast.parse`, *and* #88's `notes.txt` plant, which fails under any `_scan` tolerance because it
+    asserts the target list rather than the parse. (The #91 review had corrected this number once
+    already, from "all four green" to "1 failed, 32 passed"; it was still one short. Two
+    corrections to the same sentence is the reason the rule below is a test and not a note.) A
+    maintainer who fixed the obvious place got a confusing partial result. Now there is one place
+    to fix and one message to read.
 
     **This is a diagnosis, not the rule.** A crash is a poor detector of a non-Python target and
     this does not make it a good one: `workbench/readout/fixtures/acme-readout.json` happens to be
     a valid Python literal, so with `exam_coverage.txt` deleted and the globs widened it is swept
-    in silence (measured: 33 passed). What asserts the extension rule is the `notes.txt` plant in
+    in silence (measured: 1 failed, 33 passed -- the survivor is the plant below, not a parse).
+    What asserts the extension rule is the `notes.txt` plant in
     `test_the_target_walk_reaches_subpackages_and_skips_caches` (#88), which holds regardless of
     any file's contents. This only makes the failure, when it comes, name the file.
 
@@ -949,7 +955,8 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
       #92 changed the failure, not the hold. Those 4 used to be bare `SyntaxError: invalid syntax`
       out of `ast.py` from **two independent parse sites**: making `_scan` tolerant left
       `test_f_strings_are_the_only_interpolation_idiom` failing anyway, since it ran its own
-      `ast.parse` (measured on `main`: 1 failed, 32 passed). There is now one site, `_parse`, and
+      `ast.parse` (re-measured on `main` for the #93 review: 2 failed, 32 passed -- that test and
+      #88's plant, which fails under any `_scan` tolerance). There is now one site, `_parse`, and
       all 4 fail with an `AssertionError` naming the file, the `SyntaxError` chained;
       `test_every_parse_of_a_swept_file_goes_through_the_parse_helper` asserts that the site count
       stays at one. "Held" everywhere else in this module means a test asserts it, and a guard
@@ -986,6 +993,26 @@ def test_the_target_walk_reaches_subpackages_and_skips_caches(tmp_path: Path) ->
     ]
 
 
+def _syntax_error_for(source: str) -> SyntaxError:
+    """The `SyntaxError` that `source` raises, reached **through `_parse`** and its chain.
+
+    Through `_parse` rather than `ast.parse` for one reason: a helper that parsed directly would
+    itself be the second parse site that
+    `test_every_parse_of_a_swept_file_goes_through_the_parse_helper` exists to forbid, and would
+    fail it. Which is the rule working.
+
+    Nothing about `source` reaches the message below -- it is parsed input, and the test that uses
+    this helper is about exactly that habit.
+    """
+    try:
+        _parse(source, "workbench/cli/notes.txt")
+    except AssertionError as exc:
+        cause = exc.__cause__
+        assert isinstance(cause, SyntaxError), "`_parse` should chain the SyntaxError it caught"
+        return cause
+    raise AssertionError("a source expected not to parse parsed cleanly")
+
+
 def test_a_target_that_is_not_python_is_named_not_crashed() -> None:
     """`_parse` turns a parse failure into a diagnosis that names the file (#92).
 
@@ -994,28 +1021,50 @@ def test_a_target_that_is_not_python_is_named_not_crashed() -> None:
     - It **names the file** and raises `AssertionError`, so a widened glob reads as a finding
       rather than as a `SyntaxError` from `ast.py:52` with no path in it. Mutation: returning
       `ast.parse(source)` without the `try` fails this on the exception type.
-    - It **does not repeat the parse error's text**. `SyntaxError` carries `.text`, the offending
-      source line, and `.msg`; an error message assembled out of parsed input is the defect this
-      repo has now found on six routes, and a swept file is input even though we wrote it. Nothing
-      secret is in our own source today -- the point is that the habit is what fails safely when
-      the input is someone else's. Mutation: appending `{exc.text}` or `{exc.msg}` to the message
-      fails this on the marker.
+    - It **does not repeat anything the parse error carries**. `SyntaxError` has `.text`, the
+      offending source line, and `.msg`; an error message assembled out of parsed input is the
+      defect this repo has now found on six routes, and a swept file is input even though we wrote
+      it. Nothing secret is in our own source today -- the point is that the habit is what fails
+      safely when the input is someone else's.
+
+      **Two cases, because one fixture cannot see both leaks.** The #93 review found this: with
+      only the `def {marker}(:` source, `exc.msg` is the constant `"invalid syntax"` and carries
+      no token, so `marker not in message` was blind to an `exc.msg` leak -- appending `{exc.msg}`
+      left this test green while the docstring claimed it pinned "both halves". It really can
+      carry parsed input: `f"{x!<token>}"` gives
+      `msg == "f-string: invalid conversion character '<token>': ..."`, the whole token verbatim.
+      So the second case parses that, and the mutations now both bite: appending `{exc.text}`
+      fails on case one, appending `{exc.msg}` fails on case two.
 
     And the helper has to still parse real Python, or every sweep assertion above it would be
     satisfied by a function that always raises.
     """
     marker = "zzUNPARSEABLEMARKERzz"
-    with pytest.raises(AssertionError) as caught:
-        _parse(f"def {marker}(:\n", "workbench/cli/notes.txt")
-    message = str(caught.value)
+    #: Each source puts the marker somewhere a different `SyntaxError` attribute would carry it:
+    #: the first only in `.text` (`.msg` is the bare "invalid syntax"), the second in `.msg` too,
+    #: as an invalid f-string conversion character. Asserted here rather than in a comment, since
+    #: a fixture whose leak is unreachable is a guard that cannot fail.
+    leaky_sources = (f"def {marker}(:\n", f'f"{{x!{marker}}}"\n')
+    for source in leaky_sources:
+        with pytest.raises(AssertionError) as caught:
+            _parse(source, "workbench/cli/notes.txt")
+        message = str(caught.value)
 
-    assert "workbench/cli/notes.txt" in message
-    assert "not valid Python" in message
-    assert marker not in message, (
-        f"the diagnosis repeats the parse error's own text, which is parsed input: {message}"
-    )
-    assert isinstance(caught.value.__cause__, SyntaxError), (
-        "the SyntaxError should be chained, so -v still shows where the parse failed"
+        assert "workbench/cli/notes.txt" in message
+        assert "not valid Python" in message
+        assert marker not in message, (
+            f"the diagnosis repeats what the parse error carries, which is parsed input: {message}"
+        )
+        assert isinstance(caught.value.__cause__, SyntaxError), (
+            "the SyntaxError should be chained, so -v still shows where the parse failed"
+        )
+
+    #: The fixtures have to differ in the way the paragraph above says, or the second case is a
+    #: copy of the first and the `exc.msg` mutation goes back to being invisible.
+    carried = [marker in (_syntax_error_for(source).msg or "") for source in leaky_sources]
+    assert carried == [False, True], (
+        "the two sources must differ in whether `SyntaxError.msg` carries the marker, or this "
+        f"test cannot see both leaks: {carried}"
     )
 
     parsed = _parse("x = 1\n", "workbench/cli/top.py")
@@ -1027,8 +1076,9 @@ def test_every_parse_of_a_swept_file_goes_through_the_parse_helper() -> None:
     """One parse site, asserted -- the half of #92 that a docstring cannot hold.
 
     `_parse`'s value is that there is nowhere else to fix. Before #92 there were three sites and a
-    tolerance added at one left another crashing (measured: 1 failed, 32 passed). Nothing stopped a
-    fourth from being added, and a reader had no way to know the sites were supposed to agree.
+    tolerance added at one left two others failing (re-measured: 2 failed, 32 passed). Nothing
+    stopped a fourth from being added, and a reader had no way to know the sites were supposed to
+    agree.
 
     So this reads *this module's own source* and asserts where `ast.parse` is called from. The one
     excused site is `test_is_guarded_discriminates`, which parses an **expression string from its
@@ -1036,9 +1086,20 @@ def test_every_parse_of_a_swept_file_goes_through_the_parse_helper() -> None:
     input but its own table.
 
     A list, not a set: a second bare call inside an already-listed function would be invisible in a
-    set. Mutations that fail this: restoring `ast.parse` in `_scan`, `_writers` or
+    set, and the #93 review confirmed that choice catches a parse hidden in a *nested* `def
+    _parse`. Mutations that fail this: restoring `ast.parse` in `_scan`, `_writers` or
     `test_f_strings_are_the_only_interpolation_idiom`; adding a new file-parsing helper that parses
     directly. A detector that found nothing fails it too -- the expected list is non-empty.
+
+    **What it cannot see**, stated rather than implied, all three measured in the #93 review with
+    every gate still green: `compile(source, relative, "exec", ast.PyCF_ONLY_AST)`, which is the
+    same parse under another name; `import ast as astmod` then `astmod.parse`; and
+    `from ast import parse` then a bare `parse(...)` -- that last only when the import sits in
+    isort order, since otherwise ruff's `I001` catches it, which is luck rather than a guard. The
+    detector matches `ast.parse` by name, exactly the limitation `GUARDS` and `_writers` have one
+    level up. Widening it to every plausible spelling would trade a readable rule for a
+    not-quite-complete one; what holds here is that a reviewer who sees any of those three in a
+    diff knows this test is the thing being routed around.
     """
     source = Path(__file__).read_text(encoding="utf-8")
     tree = _parse(source, Path(__file__).name)
