@@ -92,6 +92,9 @@ STUB_CURL = """#!/bin/bash
 #   MISSING_STATUS      what an unknown tag answers (default 404; 503 to test a bad day)
 #   NO_REPLY_FOR        a ref the manifest leg cannot reach at all (curl exit 28)
 #   NO_REPLY_MANIFEST=1 the manifest leg never gets a reply, for any ref
+#   BLANK_BEARER=1      the token endpoint answers 200 with an empty token string (named this
+#                       way, not `EMPTY_TOKEN`, for the `S106` reason given above)
+#   GARBAGE_BODY=1      a 200 whose body is not a manifest at all
 #   AUTH_ENDPOINT_DOWN  the token endpoint is down for every call
 #   AUTH_FAILS_FIRST/AUTH_FAILS_AFTER   ...for the first N calls, or from the Nth on
 out=""
@@ -113,8 +116,14 @@ if [[ "$ref" == *"/token?"* ]]; then
     [[ -n "${AUTH_FAILS_FIRST:-}" && $seen -lt ${AUTH_FAILS_FIRST} ]] && exit 22
     [[ -n "${AUTH_FAILS_AFTER:-}" && $seen -ge ${AUTH_FAILS_AFTER} ]] && exit 22
   fi
-  echo '{"token":"anon-xyz"}'
-  exit 0
+  if [[ "${BLANK_BEARER:-}" == 1 ]]; then
+    # `jq -er` exits 0 on an empty string -- only null or absent exits 1 -- so this is what
+    # `[ -n "$token" ]` in the workflow exists to catch.
+    echo '{"token":""}'
+  else
+    echo '{"token":"anon-xyz"}'
+  fi
+exit 0
 fi
 tag="${ref##*/manifests/}"
 # No reply at all: curl exit 28 (operation timed out), nothing written, no status printed. This is
@@ -127,6 +136,10 @@ if [[ -n "$blind" ]]; then
   exit 28
 fi
 body() {
+  if [[ "${GARBAGE_BODY:-}" == 1 ]]; then
+    echo 'this is not a manifest'
+    return
+  fi
   if [[ "${REAL_PLATFORMS:-linux/amd64 linux/arm64}" == none ]]; then
     echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}'
     return
@@ -156,7 +169,15 @@ if [[ -n "$out" ]]; then
 else
   [[ "$status" == 200 ]] && body
 fi
-[[ -n "$want_code" ]] && printf '%s' "$status"
+# The format string is honoured rather than assumed: a `-w` the workflow changed to something
+# else must not come back as a status. Real curl prints `0` for these on success, so the workflow
+# would write `answered-0` and fail closed -- but a stub that ignored the format would hide that a
+# later edit had stopped asking for the status at all (#94 review).
+case "${want_code:-}" in
+  "") ;;
+  '%{http_code}') printf '%s' "$status" ;;
+  *) printf '0' ;;
+esac
 # `-f` (the token leg) turns an error status into exit 22; without it (the manifest leg) curl
 # exits 0 because it got a reply, which is exactly the distinction the workflow now reads.
 if [[ "$status" != 200 && " ${args[*]} " == *" -fsS "* ]]; then
@@ -246,6 +267,10 @@ def test_a_published_multi_arch_tag_is_the_only_thing_that_passes(tmp_path: Path
     platforms = [line for line in passed.stdout.splitlines() if line.startswith("platforms:")]
     assert platforms == ["platforms: linux/amd64 linux/arm64"], platforms
     assert "::error" not in passed.stdout + passed.stderr
+    # The summary is the artifact a pin bump would quote, and nothing asserted it: moving the `OK`
+    # line above the arm64 gate passed everything (#94 review). Asserted on both sides -- written
+    # on a pass, and *not* written when the gate refuses, which is what makes the placement matter.
+    assert "Anonymous pull of" in (tmp_path / "summary").read_text(encoding="utf-8")
 
 
 def test_the_negative_control_catches_a_registry_that_serves_everything(tmp_path: Path) -> None:
@@ -262,12 +287,26 @@ def test_the_negative_control_catches_a_registry_that_serves_everything(tmp_path
 
 
 def test_a_private_or_missing_image_fails_with_the_visibility_remedy(tmp_path: Path) -> None:
-    """The failure the workflow exists for: the deployer's pull would abort the whole deploy."""
+    """The failure the workflow exists for: the deployer's pull would abort the whole deploy.
+
+    The **status is in the message**, and that is not decoration. Dropping `-f` from the manifest
+    leg is what lets a 404 be told from a timeout, and it also means curl prints nothing on a 4xx:
+    `/tmp/pull.err` is empty, so without the status printed from the phase, 401, 403 and 404 read
+    alike in the log (#94 review measured exactly that regression). A private package and a
+    mistyped tag have different remedies, and 401 vs 404 is how you tell them apart.
+    """
     refused = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-somethingelse")
     assert refused.returncode != 0
     assert "could not be read without credentials" in refused.stderr
     assert "Change visibility" in refused.stderr
     assert "every app in apps.yaml and not only this one" in refused.stderr
+    assert "answered 404" in refused.stderr, "the log must say which 4xx the registry gave"
+
+    # A 401 is the shape a private package actually returns, and it must not print as a 404.
+    unauthorised = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS="401")
+    assert unauthorised.returncode != 0
+    assert "answered 401" in unauthorised.stderr
+    assert "404" not in unauthorised.stderr
 
 
 def test_a_dead_token_endpoint_does_not_blame_the_package(tmp_path: Path) -> None:
@@ -438,7 +477,7 @@ def test_a_control_that_never_reached_the_registry_is_not_a_refusal(tmp_path: Pa
     at all, and only the first says anything about this package. A sustained outage fails the real
     pull too, so the job could not go green on one -- but down for the control's call and up for
     the next, the control passed vacuously and the real tag then read fine. The phase check after
-    the control closes it: `manifest` means the request was made and the answer was no.
+    the control closes it: only `answered-4*` means the registry was asked and said no.
 
     Mutation: deleting that check returns this to 0, a green job on a control that proved nothing.
     """
@@ -462,6 +501,9 @@ def test_the_arm64_requirement_is_the_whole_platform_not_the_substring(tmp_path:
     assert wrong_os.returncode != 0
     assert "no linux/arm64 manifest" in wrong_os.stdout
     assert "found: windows/arm64" in wrong_os.stdout
+    assert (tmp_path / "summary").read_text(encoding="utf-8") == "", (
+        "a refused image must not leave an `OK` line in the step summary for someone to quote"
+    )
 
 
 def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
@@ -595,3 +637,78 @@ def test_the_arm64_match_is_fenced_by_spaces_not_just_the_whole_platform(tmp_pat
     assert suffixed.returncode != 0
     assert "no linux/arm64 manifest" in suffixed.stdout
     assert "found: linux/arm64x" in suffixed.stdout
+
+
+def test_the_arm64_fence_holds_on_both_sides(tmp_path: Path) -> None:
+    """`xlinux/arm64` and `linux/arm64x` are both arm64s the deploy cannot use.
+
+    Third time this shape has come up on this PR, which is the reason it gets its own test rather
+    than another assertion in an existing one. `*" linux/arm64 "*)` has a space at each end and
+    each was pinned separately: `windows/arm64` pins the `linux/` prefix, `linux/arm64x` pins the
+    trailing space, and dropping the **leading** space still passed 16/16 until this case -- the
+    #94 review measured `linux/amd64 xlinux/arm64` giving returncode 0 and an `OK` summary, a
+    false green in the shipped check.
+    """
+    for platform in ("xlinux/arm64", "linux/arm64x", "windows/arm64", "linux/arm64-v8"):
+        refused = _run(
+            tmp_path,
+            tag="sha-abc1234",
+            REAL_TAG="sha-abc1234",
+            REAL_PLATFORMS=f"linux/amd64 {platform}",
+        )
+        assert refused.returncode != 0, f"{platform!r} was accepted as linux/arm64"
+        assert "no linux/arm64 manifest" in refused.stdout
+        assert (tmp_path / "summary").read_text(encoding="utf-8") == ""
+
+
+def test_an_empty_bearer_never_reaches_the_manifest_request(tmp_path: Path) -> None:
+    """`[ -n "$token" ] || return 1` is load-bearing, and was held by nothing.
+
+    `jq -er` exits **0** on `{"token":""}` -- only `null` or an absent key exits 1 -- so without
+    that line an empty `Authorization: Bearer` header would go out, and the refusal that came back
+    would be reported as a private package. Measured in the #94 review: deleting the line passed
+    16/16.
+
+    The phase is the tell. An empty token means the manifest request was never sent, so the
+    control must report `'token'`, not a refusal.
+    """
+    empty = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", BLANK_BEARER="1")
+    assert empty.returncode != 0
+    assert "did not hear a refusal" in empty.stdout
+    assert "'token'" in empty.stdout, "an empty token must not count as a manifest request"
+    assert "Change visibility" not in empty.stdout + empty.stderr
+
+
+def test_a_reply_that_is_not_a_manifest_is_named_as_such(tmp_path: Path) -> None:
+    """The `jq` failure branch, which no fixture reached: the repo's stub always wrote valid JSON.
+
+    A 200 carrying something that is not a manifest is a different fact from a 404 and from an
+    index without arm64, and it had its own message and no test. Deleting the branch passed 16/16.
+    """
+    garbage = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", GARBAGE_BODY="1")
+    assert garbage.returncode != 0
+    assert "answered something that is not a manifest" in garbage.stdout
+    assert (tmp_path / "summary").read_text(encoding="utf-8") == ""
+
+
+def test_the_request_the_workflow_sends_is_the_one_crane_sends() -> None:
+    """Three properties of the request that only the shipped text can show.
+
+    The stub cannot hold these: it ignores headers, so dropping the `Accept` list or `--max-time`
+    is invisible behaviourally (#94 review). The `Accept` list is load-bearing by the file's own
+    comment -- four separate header lines leave which one a registry honours up to the registry,
+    and a wrong choice there reads here as "private" and sends someone to Package settings for
+    nothing. `--max-time` is what turns a hung registry into a failure rather than a job that sits
+    until the 10-minute timeout with no diagnosis.
+    """
+    pull = _step_script(PULL)
+    assert "-w '%{http_code}'" in pull, (
+        "the status is what tells a refusal from silence; without it the phase cannot be written"
+    )
+    assert pull.count("--max-time 30") == 2, "both requests must time out rather than hang"
+    assert 'accept="${accept},' in pull and pull.count('accept="${accept},') == 3, (
+        "the four media types must be sent as one comma-joined Accept header, as crane sends them"
+    )
+    assert '-H "Accept: ${accept}"' in pull
+    # And the bearer is the anonymous one from the token endpoint, not something else.
+    assert '-H "Authorization: Bearer ${token}"' in pull

@@ -187,7 +187,10 @@ jobs:
           esac
           echo "negative control: a nonexistent tag is refused, as it must be"
 
-          # Can it pass? Only if the real tag reads without credentials.
+          # Can it pass? Only if the real tag reads without credentials. The status is printed
+          # from the phase rather than from curl: dropping `-f` above is what lets a 404 be told
+          # from a timeout, and it also means curl says nothing on a 4xx, so `/tmp/pull.err` is
+          # empty and 401, 403 and 404 would otherwise read alike in the log (#94 review).
           if ! manifest=$(fetch "${TAG}" 2>/tmp/pull.err); then
             reached=$(cat "$phase")
             if [ "$reached" = token ]; then
@@ -213,7 +216,8 @@ jobs:
               } >&2
             else
               {
-                echo "::error::ghcr.io/${REPO}:${TAG} could not be read without credentials."
+                echo "::error::ghcr.io/${REPO}:${TAG} could not be read without credentials"
+                echo "(the registry answered ${reached#answered-})."
                 echo "If the package is private, make it public once -- the repository's"
                 echo "Packages -> package settings -> Change visibility -- then re-run this job."
                 echo "Until then the AWS deploy aborts at 'crane copy', before the apply, for"
