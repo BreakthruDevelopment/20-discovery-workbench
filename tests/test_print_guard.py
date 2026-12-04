@@ -1060,11 +1060,20 @@ def test_a_target_that_is_not_python_is_named_not_crashed() -> None:
         )
 
     #: The fixtures have to differ in the way the paragraph above says, or the second case is a
-    #: copy of the first and the `exc.msg` mutation goes back to being invisible.
-    carried = [marker in (_syntax_error_for(source).msg or "") for source in leaky_sources]
-    assert carried == [False, True], (
+    #: copy of the first and the `exc.msg` mutation goes back to being invisible. Both halves are
+    #: asserted, because the #93 re-review found the `msg` half alone is not enough: a fixture one
+    #: degraded to `f"# {marker}\ndef g(:\n"` keeps `carried == [False, True]` and leaves it inert
+    #: for the `.text` leak it exists to cover, with this comment still claiming otherwise.
+    errors = [_syntax_error_for(source) for source in leaky_sources]
+    carried_in_msg = [marker in (error.msg or "") for error in errors]
+    carried_in_text = [marker in (error.text or "") for error in errors]
+    assert carried_in_msg == [False, True], (
         "the two sources must differ in whether `SyntaxError.msg` carries the marker, or this "
-        f"test cannot see both leaks: {carried}"
+        f"test cannot see both leaks: {carried_in_msg}"
+    )
+    assert carried_in_text == [True, True], (
+        "both sources must carry the marker in `SyntaxError.text`, or the case whose `.text` lost "
+        f"it is inert for the leak it is named for: {carried_in_text}"
     )
 
     parsed = _parse("x = 1\n", "workbench/cli/top.py")
@@ -1095,7 +1104,9 @@ def test_every_parse_of_a_swept_file_goes_through_the_parse_helper() -> None:
     every gate still green: `compile(source, relative, "exec", ast.PyCF_ONLY_AST)`, which is the
     same parse under another name; `import ast as astmod` then `astmod.parse`; and
     `from ast import parse` then a bare `parse(...)` -- that last only when the import sits in
-    isort order, since otherwise ruff's `I001` catches it, which is luck rather than a guard. The
+    isort order, since otherwise ruff's `I001` catches it, which is luck rather than a guard. A
+    fourth, from the re-review: a module-level or local alias, `_p = ast.parse` then `_p(source)`.
+    (`getattr(ast, "parse")(source)` is *not* a gap, but only because ruff's `B009` refuses it.) The
     detector matches `ast.parse` by name, exactly the limitation `GUARDS` and `_writers` have one
     level up. Widening it to every plausible spelling would trade a readable rule for a
     not-quite-complete one; what holds here is that a reviewer who sees any of those three in a
