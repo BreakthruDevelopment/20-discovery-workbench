@@ -111,28 +111,49 @@ jobs:
           accept="${accept},application/vnd.oci.image.manifest.v1+json"
           accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
 
-          # Which half of `fetch` failed, for the error below. App 18's port says a dead token
-          # endpoint "is a different fact with a different remedy" -- true, and its `|| return 1`
-          # does stop an empty bearer being sent, but the operator was still told to go and change
-          # the package's visibility. Measured with a stubbed registry: a dead token endpoint and a
-          # genuinely private package produced *identical* output, and the token case showed no
-          # curl error at all, because `jq -er` swallows it. So the phase is recorded and the
-          # remedy follows it.
+          # How far `fetch` got, and what it heard. App 18's port says a dead token endpoint "is
+          # a different fact with a different remedy" -- true, and its `|| return 1` does stop an
+          # empty bearer being sent, but the operator was still told to change the package's
+          # visibility. Measured with a stubbed registry: a dead token endpoint and a genuinely
+          # private package produced *identical* output, and the token case showed no curl error
+          # at all, because `jq -er` swallows it.
+          #
+          # **It records the reply, not the intention.** Two reviewers found the same defect in
+          # the first version of this file, which set the phase to `manifest` *before* the request:
+          # a manifest-leg timeout then read exactly like a 404, so a control that heard nothing
+          # passed and the job went green on the real tag moments later (measured: returncode 0,
+          # "a nonexistent tag is refused", `platforms: linux/amd64 linux/arm64`). A guard that
+          # cannot tell an answer from an attempt is a guard that cannot fail -- this repo's
+          # recurring defect, in the one place built to refuse it.
+          #
+          # So the manifest leg drops `-f` and reads `%{http_code}`: curl then exits non-zero only
+          # when there was no reply at all, and the status says what the reply was. `answered-404`
+          # is a refusal; `answered-503` is the registry having a bad day, which is not a statement
+          # about this package and must not be reported as one.
           phase=$(mktemp)
+          body=$(mktemp)
 
-          fetch() { # $1 = tag or digest; prints the manifest, non-zero if the registry refuses
-            local token
+          fetch() { # $1 = tag or digest; prints the manifest, non-zero unless the answer was 2xx
+            local token status
             printf 'token' > "$phase"
-            # `|| return 1` because this runs inside `if`, where `set -e` is off.
+            # `|| return 1` because this runs inside `if`, where `set -e` is off: without it a
+            # dead token endpoint reaches the manifest request as an empty bearer.
             token=$(curl -fsS --max-time 30 \
               "https://ghcr.io/token?scope=repository:${REPO}:pull&service=ghcr.io" \
               | jq -er '.token') || return 1
             [ -n "$token" ] || return 1
-            printf 'manifest' > "$phase"
-            curl -fsS --max-time 30 \
+            # `manifest-sent` until a reply arrives. If curl cannot get one, the phase stays here
+            # and every caller below treats it as "we did not hear", never as "it said no".
+            printf 'manifest-sent' > "$phase"
+            status=$(curl -sS --max-time 30 -o "$body" -w '%{http_code}' \
               -H "Authorization: Bearer ${token}" \
               -H "Accept: ${accept}" \
-              "https://ghcr.io/v2/${REPO}/manifests/$1"
+              "https://ghcr.io/v2/${REPO}/manifests/$1") || return 1
+            printf 'answered-%s' "$status" > "$phase"
+            case "$status" in
+              2*) cat "$body" ;;
+              *) return 1 ;;
+            esac
           }
 
           # Can this check fail? If a tag that cannot exist is served, the registry is answering
@@ -150,28 +171,45 @@ jobs:
             printf '%s' "$served" | head -c 400
             exit 1
           fi
-          # ...and it refused it for the right reason. Without this, a token endpoint that is
-          # down for *only this call* makes the control pass vacuously and the job go green on a
-          # real tag moments later -- the #94 review's finding, and the overstatement it caught in
-          # a comment above, which claimed the job "cannot go green" on an outage. The phase file
-          # knows: `manifest` means the request was made and the registry answered no, which is
-          # the only refusal that says anything about this package.
-          if [ "$(cat "$phase")" != manifest ]; then
-            echo "::error::the negative control never reached the manifest request, so its"
-            echo "refusal proves nothing about ghcr.io/${REPO}. Re-run the job."
-            exit 1
-          fi
+          # ...and it refused it for the right reason. A 4xx is the registry saying no, which is
+          # the only refusal that says anything about this package. Anything else -- a token
+          # outage, no reply at all, a 5xx -- is this job failing to ask, and a control that
+          # cannot tell those apart passes on silence.
+          case "$(cat "$phase")" in
+            answered-4*) ;;
+            *)
+              echo "::error::the negative control did not hear a refusal (got"
+              echo "'$(cat "$phase")'), so it proves nothing about ghcr.io/${REPO} and the pull"
+              echo "below would be green for no reason. This is the registry or this runner's"
+              echo "network, not the package's visibility. Re-run the job."
+              exit 1
+              ;;
+          esac
           echo "negative control: a nonexistent tag is refused, as it must be"
 
           # Can it pass? Only if the real tag reads without credentials.
           if ! manifest=$(fetch "${TAG}" 2>/tmp/pull.err); then
-            if [ "$(cat "$phase")" = token ]; then
+            reached=$(cat "$phase")
+            if [ "$reached" = token ]; then
               {
                 echo "::error::no anonymous pull token could be obtained from ghcr.io/token."
                 echo "This says nothing about ghcr.io/${REPO}:${TAG}: the request that would"
                 echo "have read it was never made. Do NOT change the package's visibility on"
                 echo "the strength of this -- re-run the job, and if it persists the registry"
                 echo "or this runner's network is the thing to look at."
+              } >&2
+            elif [ "$reached" = manifest-sent ]; then
+              {
+                echo "::error::ghcr.io answered nothing for ${REPO}:${TAG} -- the manifest"
+                echo "request got no reply at all (timeout or a dropped connection), so this"
+                echo "is not a statement about the package. Do NOT change the package's"
+                echo "visibility on the strength of this; re-run the job."
+              } >&2
+            elif [ "${reached#answered-5}" != "$reached" ]; then
+              {
+                echo "::error::ghcr.io returned ${reached#answered-} for ${REPO}:${TAG}."
+                echo "A 5xx is the registry failing, not this package being private. Do NOT"
+                echo "change the package's visibility on the strength of this; re-run the job."
               } >&2
             else
               {

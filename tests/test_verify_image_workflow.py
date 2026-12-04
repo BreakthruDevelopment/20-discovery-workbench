@@ -81,11 +81,32 @@ def _step_script(name_token: str) -> str:
 #: name holds "token" and whose value is a literal, and it is right to -- this file passes no
 #: credential anywhere, and a name that needs a `noqa` to say so is the wrong name.
 STUB_CURL = """#!/bin/bash
-url="${@: -1}"
-if [[ "$url" == *"/token?"* ]]; then
+# A stub `ghcr.io`, driven entirely by the environment so a test asks for an answer rather than
+# for a mock. It emulates the two shapes the workflow uses: `-fsS ... | jq` for the token, and
+# `-sS -o <file> -w '%{http_code}'` for the manifest.
+#
+#   REAL_TAG            the one tag whose manifest answers REAL_STATUS (default 200)
+#   REAL_STATUS         what REAL_TAG answers, for an outage that starts after the control
+#   SERVE_ALL=1         every tag is 2xx (what the negative control exists to catch)
+#   REAL_PLATFORMS      the index's entries, or "none" for a plain manifest
+#   MISSING_STATUS      what an unknown tag answers (default 404; 503 to test a bad day)
+#   NO_REPLY_FOR        a ref the manifest leg cannot reach at all (curl exit 28)
+#   NO_REPLY_MANIFEST=1 the manifest leg never gets a reply, for any ref
+#   AUTH_ENDPOINT_DOWN  the token endpoint is down for every call
+#   AUTH_FAILS_FIRST/AUTH_FAILS_AFTER   ...for the first N calls, or from the Nth on
+out=""
+ref=""
+want_code=""
+args=("$@")
+for index in "${!args[@]}"; do
+  case "${args[index]}" in
+    -o) out="${args[index+1]}" ;;
+    -w) want_code="${args[index+1]}" ;;
+    https://*) ref="${args[index]}" ;;
+  esac
+done
+if [[ "$ref" == *"/token?"* ]]; then
   [[ "${AUTH_ENDPOINT_DOWN:-}" == 1 ]] && exit 22
-  # Down for the first N calls only: the transient outage that made the negative control pass
-  # vacuously before the phase check was added.
   if [[ -n "${AUTH_FAILS_FIRST:-}${AUTH_FAILS_AFTER:-}" && -n "${COUNTER_FILE:-}" ]]; then
     seen=$(cat "$COUNTER_FILE" 2>/dev/null || echo 0)
     echo $((seen + 1)) > "$COUNTER_FILE"
@@ -95,8 +116,17 @@ if [[ "$url" == *"/token?"* ]]; then
   echo '{"token":"anon-xyz"}'
   exit 0
 fi
-ref="${url##*/manifests/}"
-serve() {
+tag="${ref##*/manifests/}"
+# No reply at all: curl exit 28 (operation timed out), nothing written, no status printed. This is
+# the case that used to read as a refusal.
+blind=""
+[[ "${NO_REPLY_MANIFEST:-}" == 1 ]] && blind=1
+[[ -n "${NO_REPLY_FOR:-}" && "$tag" == "${NO_REPLY_FOR}" ]] && blind=1
+if [[ -n "$blind" ]]; then
+  echo "curl: (28) Operation timed out" >&2
+  exit 28
+fi
+body() {
   if [[ "${REAL_PLATFORMS:-linux/amd64 linux/arm64}" == none ]]; then
     echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}'
     return
@@ -111,15 +141,29 @@ serve() {
   printf ',{"platform":{"os":"unknown","architecture":"unknown"}}]}'
 }
 if [[ "${SERVE_ALL:-}" == 1 ]]; then
-  serve
-  exit 0
+  status=200
+elif [[ "$tag" == "${REAL_TAG:-}" ]]; then
+  status="${REAL_STATUS:-200}"
+else
+  status="${MISSING_STATUS:-404}"
 fi
-if [[ "$ref" == "${REAL_TAG:-}" ]]; then
-  serve
-  exit 0
+if [[ -n "$out" ]]; then
+  if [[ "$status" == 200 ]]; then
+    body > "$out"
+  else
+    echo '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' > "$out"
+  fi
+else
+  [[ "$status" == 200 ]] && body
 fi
-echo "curl: (22) The requested URL returned error: 404" >&2
-exit 22
+[[ -n "$want_code" ]] && printf '%s' "$status"
+# `-f` (the token leg) turns an error status into exit 22; without it (the manifest leg) curl
+# exits 0 because it got a reply, which is exactly the distinction the workflow now reads.
+if [[ "$status" != 200 && " ${args[*]} " == *" -fsS "* ]]; then
+  echo "curl: (22) The requested URL returned error: $status" >&2
+  exit 22
+fi
+exit 0
 """
 
 #: Commands a two-step registry check has no business running. The steps are executed here, so
@@ -243,7 +287,8 @@ def test_a_dead_token_endpoint_does_not_blame_the_package(tmp_path: Path) -> Non
     """
     sustained = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_ENDPOINT_DOWN="1")
     assert sustained.returncode != 0
-    assert "never reached the manifest request" in sustained.stdout
+    assert "did not hear a refusal" in sustained.stdout
+    assert "'token'" in sustained.stdout, "the error should name how far the control got"
     assert "Change visibility" not in sustained.stdout + sustained.stderr
 
     after_the_control = _run(
@@ -334,32 +379,40 @@ def test_the_workflow_asks_for_no_permissions_and_carries_no_credential() -> Non
     # workflow-level `permissions: {}` above can stay exactly as written while the job is handed
     # `packages: read`. That plus a `-u` on the token curl restores `publish.yml`'s authenticated
     # non-check -- the precise hole this workflow exists to fill -- and neither half was caught.
-    assert directives.count("permissions:") == 1, (
+    # Quote-tolerant, because `"permissions":` is the same key and `count("permissions:")` did
+    # not see it -- the #94 re-review got a job-level override past this with quoted keys.
+    keys = re.findall(r'^\s*"?permissions"?\s*:', directives, re.MULTILINE)
+    assert len(keys) == 1, (
         "a second `permissions:` key means a job-level override, which can re-grant what the "
-        "workflow-level `permissions: {}` gives up"
+        f"workflow-level `permissions: {{}}` gives up: {keys}"
     )
-    for credential in (
-        "secrets.",
-        "GITHUB_TOKEN",
-        # `github.token` is the same token under the expression name, and was the other half of
-        # that regression: it is not a secret, so a credential list of secrets alone misses it.
-        "github.token",
-        "github.actor",
-        "docker/login-action",
-        # A credential reaching `curl` directly, rather than through an action.
-        "-u ",
-        "--user",
-        "netrc",
-    ):
-        assert credential not in directives, (
+    # Case-folded, because `${{ github.TOKEN }}` is the same expression, and the search is for a
+    # shape rather than a spelling: `github['token']` got past a substring list in the #94
+    # re-review. Those spellings are inert while `permissions: {}` holds -- the token has no
+    # `packages` scope -- but the pair of them is what restores the authenticated pull, and a
+    # credential list that only catches the common spelling is the kind of guard this file exists
+    # to refuse.
+    folded = directives.lower()
+    for credential in ("secrets.", "github_token", "github.actor", "docker/login-action"):
+        assert credential not in folded, (
             f"{credential!r} would make this an authenticated pull, which is the hole this "
             "workflow exists to fill rather than repeat"
         )
-    # Whitespace-tolerant, because `packages:  read` with two spaces is the same grant and the
-    # literal string missed it.
-    assert not re.search(r"packages:\s*(read|write)", directives), (
-        "a `packages` scope would authenticate the pull this job exists to make anonymously"
-    )
+    for pattern in (
+        # `github.token`, `github['token']`, `github[ "token" ]`.
+        r"github\s*[.\[]\s*['\"]?token",
+        # A credential handed to curl directly rather than through an action.
+        r"(^|\s)(-u|--user)(\s|=)",
+        r"netrc",
+        # Any `packages` scope, however spaced or quoted.
+        r'"?packages"?\s*:\s*"?(read|write)',
+        # A hand-built credential header that is not the anonymous bearer from ghcr.io/token.
+        r"Authorization:\s*Basic",
+    ):
+        assert not re.search(pattern, directives, re.IGNORECASE | re.MULTILINE), (
+            f"a credential matching {pattern!r} would authenticate the pull this job exists to "
+            "make anonymously"
+        )
     # The comment stripper has to be the reason, not an empty string: a `_directives()` that
     # returned nothing would satisfy every assertion above it.
     assert "jobs:" in directives and "ghcr.io/token" in directives
@@ -391,7 +444,7 @@ def test_a_control_that_never_reached_the_registry_is_not_a_refusal(tmp_path: Pa
     """
     transient = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", AUTH_FAILS_FIRST="1")
     assert transient.returncode != 0, transient.stdout + transient.stderr
-    assert "never reached the manifest request" in transient.stdout
+    assert "did not hear a refusal" in transient.stdout
     # And the real pull is not reported: the job stopped at the control.
     assert "platforms:" not in transient.stdout
 
@@ -424,13 +477,19 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
     for command in ("rm", "chmod", "apt-get"):
         assert command in FORBIDDEN
 
-    # `_fence` has to refuse something, or it is a no-op that every caller passes through.
-    try:
-        _fence("echo hello; rm -rf /\n")
-    except AssertionError:
-        pass
-    else:  # pragma: no cover - only reached if the fence stops fencing
-        raise AssertionError("_fence accepted a script that does not start by failing closed")
+    # Both of `_fence`'s halves have to refuse something, or each is a no-op every caller passes
+    # through. The #94 re-review found the denylist loop unexercised: the old probe started with
+    # `echo`, so the `startswith` assert fired first and the loop was never reached -- deleting
+    # the loop entirely left this file green. One probe per half now.
+    for probe, half in (
+        ("echo hello\n", "the shape assertion"),
+        ("set -euo pipefail\nrm -rf /\n", "the denylist"),
+    ):
+        try:
+            _fence(probe)
+        except AssertionError:
+            continue
+        raise AssertionError(f"_fence no longer refuses anything through {half}")
 
     # A full-line comment goes; a line carrying a trailing comment stays, credential and all.
     # `"#" in line` would drop the second, which is how a smuggled credential would hide.
@@ -440,3 +499,99 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
     assert "fetch() { # $1 = tag or digest" in stripped, (
         "a line with a trailing comment was dropped, so a credential could hide behind one"
     )
+
+
+def test_a_control_that_got_no_reply_is_not_a_refusal(tmp_path: Path) -> None:
+    """The defect two reviewers found in this PR's first version, and the reason for `%{http_code}`.
+
+    The phase used to be set to `manifest` *before* the request, so a manifest-leg timeout read
+    exactly like a 404: the control "refused" a tag it never heard about and the job went green on
+    the real tag moments later. Measured then, against a stub that timed out only for
+    `sha-0000000`: returncode 0, "a nonexistent tag is refused", `platforms: linux/amd64
+    linux/arm64`. A guard that cannot tell an answer from an attempt cannot fail.
+
+    Two shapes here, because they reach the two readings of the phase:
+
+    - no reply for **the control's ref only**, which is the transient case that went green;
+    - no reply for **anything**, which must fail *and* must not blame the package's visibility.
+    """
+    control_only = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", NO_REPLY_FOR="sha-0000000"
+    )
+    assert control_only.returncode != 0, control_only.stdout + control_only.stderr
+    assert "did not hear a refusal" in control_only.stdout
+    assert "'manifest-sent'" in control_only.stdout
+    assert "platforms:" not in control_only.stdout, "the job reported a pull after a blind control"
+
+    everything = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", NO_REPLY_MANIFEST="1")
+    assert everything.returncode != 0
+    assert "Change visibility" not in everything.stdout + everything.stderr, (
+        "no reply from the registry must not be reported as a private package"
+    )
+
+
+def test_a_registry_having_a_bad_day_is_not_a_refusal_either(tmp_path: Path) -> None:
+    """`answered-503` is the registry failing, not this package being private.
+
+    With `-f` and an exit-code test, a 5xx was indistinguishable from a 404, so the control would
+    have accepted a 503 as "refused" and the real pull would have sent someone to Package
+    settings over it. Reading `%{http_code}` makes both cases say what actually happened.
+    """
+    control_got_503 = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", MISSING_STATUS="503"
+    )
+    assert control_got_503.returncode != 0
+    assert "did not hear a refusal" in control_got_503.stdout
+    assert "'answered-503'" in control_got_503.stdout
+
+
+def test_an_outage_that_starts_after_the_control_reaches_the_pulls_own_branches(
+    tmp_path: Path,
+) -> None:
+    """The two error branches after the control, and the reason this test exists at all.
+
+    Written because they were **unreachable**. Measured while verifying this change: deleting the
+    `manifest-sent` branch and deleting the `answered-5*` branch each left the file green at 15
+    passed, because every case that produced those phases was caught by the control first -- the
+    control asks for `sha-0000000` through the same `fetch`, so a registry down for everything
+    never gets as far as the real tag. A branch no test can reach is a branch that cannot fail,
+    which is the whole subject of this file.
+
+    What reaches them is an outage that begins **after** the control heard its 404: the control
+    passes on `sha-0000000`, and the real tag then times out, or 503s. Neither may mention
+    visibility -- that is the wrong-remedy defect this PR fixed for the token leg, and these are
+    the same defect two legs over.
+    """
+    no_reply = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", NO_REPLY_FOR="sha-abc1234")
+    assert no_reply.returncode != 0
+    assert "answered nothing" in no_reply.stderr
+    assert "Change visibility" not in no_reply.stderr
+    assert "negative control: a nonexistent tag is refused" in no_reply.stdout
+
+    bad_day = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS="503")
+    assert bad_day.returncode != 0
+    assert "returned 503" in bad_day.stderr
+    assert "Change visibility" not in bad_day.stderr, (
+        "a 5xx is the registry failing, not a private package"
+    )
+    assert "negative control: a nonexistent tag is refused" in bad_day.stdout
+
+    # And a 404 on the real tag *is* the private-or-missing case, which must still say so.
+    missing = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS="404")
+    assert missing.returncode != 0
+    assert "Change visibility" in missing.stderr
+
+
+def test_the_arm64_match_is_fenced_by_spaces_not_just_the_whole_platform(tmp_path: Path) -> None:
+    """`linux/arm64x` is not `linux/arm64`, and `*"linux/arm64"*` would accept it.
+
+    From the #94 re-review: the `windows/arm64` case pins the `linux/` half, but dropping the
+    spaces from `*" linux/arm64 "*)` still passed, because no fixture offered a platform that
+    *starts* with `linux/arm64`. `crane copy --platform linux/arm64` wants the exact string.
+    """
+    suffixed = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_PLATFORMS="linux/arm64x"
+    )
+    assert suffixed.returncode != 0
+    assert "no linux/arm64 manifest" in suffixed.stdout
+    assert "found: linux/arm64x" in suffixed.stdout
