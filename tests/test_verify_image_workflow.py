@@ -637,7 +637,21 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted(tmp_path: Path)
     # accepts it -- which is #97: a dropped letter passed while doing nothing. Probing with an
     # unrelated name alone cannot tell the two forms apart, so reverting to the weaker one was
     # green. Probing with a prefix pins the form itself.
-    for absent in ("NOT_A_KNOB_THE_STUB_READS", "REQUIRE_ACCEP"):
+    #
+    # ...but only while that value is a *strict* prefix of a knob the stub really reads, which is
+    # a property of a spelling held somewhere else, so this asks the stub rather than trusting it
+    # (#99). Rename `REQUIRE_ACCEPT` and the probe becomes a prefix of nothing: both values
+    # collapse to "an unrelated name", and the form stops being pinned with nothing red. Measured:
+    # the rename alone is 23 passed (correct, the knob check still works), and the rename *plus* a
+    # revert to `knob in STUB_CURL` is also 23 passed -- the pin silently gone. Deriving the knobs
+    # here turns that into a failure whose message says what to do.
+    prefix_probe = "REQUIRE_ACCEP"
+    knobs = re.findall(r"\$\{([A-Z_]+)[:}]", STUB_CURL)
+    assert any(knob.startswith(prefix_probe) and knob != prefix_probe for knob in knobs), (
+        f"{prefix_probe!r} is no longer a strict prefix of any knob the stub reads, so it no "
+        f"longer pins `_run`'s check to the expansion form -- point it at a knob that exists"
+    )
+    for absent in ("NOT_A_KNOB_THE_STUB_READS", prefix_probe):
         try:
             _run(tmp_path, tag="sha-abc1234", **{absent: "1"})
         except AssertionError:
