@@ -240,6 +240,18 @@ def _fence(script: str) -> None:
 
 def _run(tmp_path: Path, *, tag: str = "", **registry: str) -> subprocess.CompletedProcess[str]:
     """Both steps, the way Actions runs them: resolve writes `$GITHUB_ENV`, the pull reads it."""
+    # A knob the stub does not read makes its test vacuous, and silently, because `**registry`
+    # accepts any keyword: `REQUIRE_ACCEPTT` for `REQUIRE_ACCEPT` left the whole file green with
+    # the enforcement that test exists to exercise switched off, and that typo plus a gutted
+    # default comparison put #95 item 1 back with nothing red (re-review of #96, measured).
+    # The knobs that assert a *failure* are self-checking -- a typo makes the job pass and the
+    # assertion fire -- but `right_accept` and `right_bearer` assert a *pass*, so for those a
+    # typo is indistinguishable from the thing they prove.
+    for knob in registry:
+        assert knob in STUB_CURL, (
+            f"{knob!r} is not a knob the stub reads, so the test asking for it proves nothing"
+        )
+
     resolve, pull = _step_script(RESOLVE), _step_script(PULL)
     _fence(resolve)
     _fence(pull)
@@ -558,14 +570,16 @@ def test_the_arm64_requirement_is_the_whole_platform_not_the_substring(tmp_path:
     )
 
 
-def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
+def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted(tmp_path: Path) -> None:
     """Second-order, and the #94 review was right that it is worth a few lines.
 
     Every behavioural test above runs through `_fence` and `FORBIDDEN`, and the no-credential test
     reads `_directives()`. An empty `FORBIDDEN`, a `_fence` that returns at once, or a
     `_directives()` whose comment filter became `"#" in line` would all leave the file green while
     removing what it checks. The first two are pinned by their own emptiness; the third by the
-    property its docstring claims -- full-line comments only.
+    property its docstring claims -- full-line comments only. `_run`'s knob check is the fourth,
+    and it is here for the same reason: deleting it leaves the file green, because what it
+    catches is a knob nobody has mistyped *yet*.
     """
     assert len(FORBIDDEN) >= 8, "the fence's denylist has been emptied"
     for command in ("rm", "chmod", "apt-get"):
@@ -605,6 +619,16 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
     )
     assert "fetch() { # $1 = tag or digest" in step, "a trailing-comment line was dropped"
     assert "https://ghcr.io/v2/${REPO}/manifests/$1" in step
+
+    # And `_run` refuses a knob the stub does not read, which is what makes a mistyped knob a
+    # failure rather than a vacuous test. The assertion fires before any subprocess starts, so
+    # this probe runs nothing.
+    try:
+        _run(tmp_path, tag="sha-abc1234", NOT_A_KNOB_THE_STUB_READS="1")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("_run no longer refuses a knob the stub does not read")
 
 
 def test_a_control_that_got_no_reply_is_not_a_refusal(tmp_path: Path) -> None:
@@ -891,6 +915,21 @@ def test_a_request_the_registry_rejects_blames_the_request_and_not_the_package(
     the dispatch input's reach, and a wrong remedy rather than a false green -- but live.
     """
     for status in ("406", "400"):
+        # The control first, as the throttle test does: a status that says the request was
+        # rejected is not the refusal the control exists to hear, so it must stop the job rather
+        # than pass it on. Pinning this half was the re-review's second finding -- folding the
+        # `400` out of the control's arm left the file green, because only the 406 half was
+        # reached. (A control 400 is not reachable from this workflow's own request, whose ref is
+        # the hard-coded `sha-0000000`; it is the arm's symmetry that is worth holding.)
+        control = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", MISSING_STATUS=status)
+        assert control.returncode != 0, f"a {status} control must not pass"
+        assert f"'answered-{status}'" in control.stdout
+        assert "rejected the negative control's own request" in control.stdout
+        assert "a nonexistent tag is refused" not in control.stdout, (
+            f"a {status} was accepted as the control's refusal"
+        )
+        assert "Change visibility" not in control.stdout + control.stderr
+
         rejected = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS=status)
         assert rejected.returncode != 0, f"a {status} must not pass"
         assert "a nonexistent tag is refused" in rejected.stdout, "the control should have passed"
