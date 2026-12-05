@@ -97,14 +97,37 @@ STUB_CURL = """#!/bin/bash
 #   GARBAGE_BODY=1      a 200 whose body is not a manifest at all
 #   AUTH_ENDPOINT_DOWN  the token endpoint is down for every call
 #   AUTH_FAILS_FIRST/AUTH_FAILS_AFTER   ...for the first N calls, or from the Nth on
+#   REQUIRE_ACCEPT      the `Accept` the manifest leg must carry (default: the four media types
+#                       crane sends). Set it to something the workflow does not send to prove
+#                       this enforcement is live rather than inert.
+#   REQUIRE_BEARER      likewise for the whole `Authorization` header value.
+#
+# The manifest leg's two headers are **enforced**, not ignored, which is what makes the shipped
+# request's correctness a behavioural fact rather than a text assertion a comment could satisfy
+# (#95). Real GHCR behaves this way too: a manifest request with no bearer is a 401, and an
+# `Accept` that does not name the index media types cannot be answered with an index.
+DEFAULT_ACCEPT=\
+'application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
 out=""
 ref=""
 want_code=""
+accept_sent=""
+authz_sent=""
 args=("$@")
 for index in "${!args[@]}"; do
   case "${args[index]}" in
     -o) out="${args[index+1]}" ;;
     -w) want_code="${args[index+1]}" ;;
+    # `-H` only: curl's `--header` would read as an unknown argument and leave both headers
+    # empty, which fails closed (406 and 401) rather than passing. Worth knowing before someone
+    # "tidies" the workflow into long options and reads the result as a private package.
+    -H)
+      header="${args[index+1]}"
+      case "$header" in
+        "Accept: "*) accept_sent="${header#Accept: }" ;;
+        "Authorization: "*) authz_sent="${header#Authorization: }" ;;
+      esac
+      ;;
     https://*) ref="${args[index]}" ;;
   esac
 done
@@ -153,7 +176,21 @@ body() {
   done
   printf ',{"platform":{"os":"unknown","architecture":"unknown"}}]}'
 }
-if [[ "${SERVE_ALL:-}" == 1 ]]; then
+# Header enforcement. The token leg returned above, so this is the manifest leg alone -- the
+# only request that carries either header.
+header_status=""
+if [[ "$accept_sent" != "${REQUIRE_ACCEPT:-$DEFAULT_ACCEPT}" ]]; then
+  # A registry cannot serve an index to a request that did not ask for one.
+  header_status=406
+elif [[ -n "${REQUIRE_BEARER:-}" ]]; then
+  [[ "$authz_sent" != "${REQUIRE_BEARER}" ]] && header_status=401
+elif [[ -z "${authz_sent#Bearer }" ]]; then
+  # No `Authorization` at all, or a `Bearer` with nothing after it.
+  header_status=401
+fi
+if [[ -n "$header_status" ]]; then
+  status="$header_status"
+elif [[ "${SERVE_ALL:-}" == 1 ]]; then
   status=200
 elif [[ "$tag" == "${REAL_TAG:-}" ]]; then
   status="${REAL_STATUS:-200}"
@@ -203,6 +240,18 @@ def _fence(script: str) -> None:
 
 def _run(tmp_path: Path, *, tag: str = "", **registry: str) -> subprocess.CompletedProcess[str]:
     """Both steps, the way Actions runs them: resolve writes `$GITHUB_ENV`, the pull reads it."""
+    # A knob the stub does not read makes its test vacuous, and silently, because `**registry`
+    # accepts any keyword: `REQUIRE_ACCEPTT` for `REQUIRE_ACCEPT` left the whole file green with
+    # the enforcement that test exists to exercise switched off, and that typo plus a gutted
+    # default comparison put #95 item 1 back with nothing red (re-review of #96, measured).
+    # The knobs that assert a *failure* are self-checking -- a typo makes the job pass and the
+    # assertion fire -- but `right_accept` and `right_bearer` assert a *pass*, so for those a
+    # typo is indistinguishable from the thing they prove.
+    for knob in registry:
+        assert knob in STUB_CURL, (
+            f"{knob!r} is not a knob the stub reads, so the test asking for it proves nothing"
+        )
+
     resolve, pull = _step_script(RESOLVE), _step_script(PULL)
     _fence(resolve)
     _fence(pull)
@@ -401,6 +450,21 @@ def _directives() -> str:
     )
 
 
+def _step_directives(name_token: str) -> str:
+    """`_step_script`, with full-line comments removed.
+
+    `_step_script` keeps the step's comments, and this step's comments are extensive -- they quote
+    the very literals the counting assertions count. So an `Accept` line or a `--max-time` could be
+    deleted from the request and left behind in a comment with every count still satisfied (#95,
+    measured: all four gates green). Mirrors `_directives()`, which strips the whole file for the
+    same reason; full-line comments only, so a literal smuggled onto a line with a trailing
+    comment is still counted.
+    """
+    return "\n".join(
+        line for line in _step_script(name_token).splitlines() if not line.lstrip().startswith("#")
+    )
+
+
 def test_the_workflow_asks_for_no_permissions_and_carries_no_credential() -> None:
     """What makes this test the deployer's path rather than `publish.yml`'s.
 
@@ -506,14 +570,16 @@ def test_the_arm64_requirement_is_the_whole_platform_not_the_substring(tmp_path:
     )
 
 
-def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
+def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted(tmp_path: Path) -> None:
     """Second-order, and the #94 review was right that it is worth a few lines.
 
     Every behavioural test above runs through `_fence` and `FORBIDDEN`, and the no-credential test
     reads `_directives()`. An empty `FORBIDDEN`, a `_fence` that returns at once, or a
     `_directives()` whose comment filter became `"#" in line` would all leave the file green while
     removing what it checks. The first two are pinned by their own emptiness; the third by the
-    property its docstring claims -- full-line comments only.
+    property its docstring claims -- full-line comments only. `_run`'s knob check is the fourth,
+    and it is here for the same reason: deleting it leaves the file green, because what it
+    catches is a knob nobody has mistyped *yet*.
     """
     assert len(FORBIDDEN) >= 8, "the fence's denylist has been emptied"
     for command in ("rm", "chmod", "apt-get"):
@@ -541,6 +607,28 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted() -> None:
     assert "fetch() { # $1 = tag or digest" in stripped, (
         "a line with a trailing comment was dropped, so a credential could hide behind one"
     )
+
+    # And the same property for the one-step reader the request assertions count through. A
+    # `_step_directives` that returned `_step_script` unchanged would put those counts back where
+    # #95 found them: satisfiable by a comment. The pull step's comments quote both literals, so
+    # they are the probe -- `--max-time 30` appears in the directives twice and in the comments
+    # as prose, and `linux/arm64` likewise.
+    step = _step_directives(PULL)
+    assert "# Exactly what `crane` does without credentials" not in step, (
+        "the step's comments were not stripped, so the counts below are back to counting prose"
+    )
+    assert "fetch() { # $1 = tag or digest" in step, "a trailing-comment line was dropped"
+    assert "https://ghcr.io/v2/${REPO}/manifests/$1" in step
+
+    # And `_run` refuses a knob the stub does not read, which is what makes a mistyped knob a
+    # failure rather than a vacuous test. The assertion fires before any subprocess starts, so
+    # this probe runs nothing.
+    try:
+        _run(tmp_path, tag="sha-abc1234", NOT_A_KNOB_THE_STUB_READS="1")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("_run no longer refuses a knob the stub does not read")
 
 
 def test_a_control_that_got_no_reply_is_not_a_refusal(tmp_path: Path) -> None:
@@ -691,6 +779,175 @@ def test_a_reply_that_is_not_a_manifest_is_named_as_such(tmp_path: Path) -> None
     assert (tmp_path / "summary").read_text(encoding="utf-8") == ""
 
 
+def test_the_shipped_accept_and_bearer_are_enforced_rather_than_asserted(tmp_path: Path) -> None:
+    """The stub refuses a request that is not the one `crane` sends -- and that refusal is live.
+
+    #95's point: the three properties in the test below are asserted against the shipped *text*,
+    and `_step_script` kept comments, so each could be satisfied while the request changed. The
+    better fix, which this is, moves them into the stub: it answers 406 unless the manifest leg
+    carries exactly the four comma-joined media types, and 401 unless it carries a bearer. A
+    comment cannot change what `curl` is handed, so every behavioural test in this file now also
+    asserts that the request is the right one -- `test_a_published_multi_arch_tag_is_the_only_
+    thing_that_passes` goes red if the `Accept` list is cut or the bearer dropped.
+
+    This test is the proof that the enforcement is not inert, which is the thing this repo keeps
+    finding: `REQUIRE_ACCEPT` and `REQUIRE_BEARER` demand something the workflow does not send,
+    and the job must fail. Without them, a stub whose comparison always matched would read
+    exactly like this one.
+    """
+    # A wrong `Accept` is a 406 -- and making that reachable turned up a third instance of
+    # #95's wrong-remedy defect, which is why the workflow changed too. Measured before the fix:
+    # 406 is a 4xx, so `answered-4*` accepted it as the control's refusal and the real tag then
+    # drew the "make the package public" message. A 406 is this job's own request being
+    # unserveable; re-running cannot fix it and neither can the package's visibility.
+    wrong_accept = _run(
+        tmp_path,
+        tag="sha-abc1234",
+        REAL_TAG="sha-abc1234",
+        REQUIRE_ACCEPT="application/vnd.oci.image.index.v1+json",
+    )
+    assert wrong_accept.returncode != 0, "a request the registry cannot serve must not pass"
+    assert "rejected the negative control's own request" in wrong_accept.stdout
+    assert "'answered-406'" in wrong_accept.stdout
+    assert "a nonexistent tag is refused" not in wrong_accept.stdout, (
+        "a 406 was accepted as the control's refusal, so the pull below proved nothing"
+    )
+    assert "Change visibility" not in wrong_accept.stdout + wrong_accept.stderr, (
+        "a 406 is this job's own request being wrong, not the package being private"
+    )
+
+    # ...and demanding exactly the four media types must *pass*. This is the half the first
+    # review of this PR found missing, and it is the one that pins the shipped list: the two
+    # assertions above exercise the knob, so gutting the stub's *default* comparison -- which is
+    # what the file's other twenty tests lean on -- left them green. Measured: both
+    # `[[ -n "${REQUIRE_ACCEPT:-}" && ... ]]` and `"${REQUIRE_ACCEPT:-$accept_sent}"`, each with
+    # a junk media type in the workflow's chain, passed 22/22 before this case existed.
+    right_accept = _run(
+        tmp_path,
+        tag="sha-abc1234",
+        REAL_TAG="sha-abc1234",
+        REQUIRE_ACCEPT=(
+            "application/vnd.oci.image.index.v1+json,"
+            "application/vnd.docker.distribution.manifest.list.v2+json,"
+            "application/vnd.oci.image.manifest.v1+json,"
+            "application/vnd.docker.distribution.manifest.v2+json"
+        ),
+    )
+    assert right_accept.returncode == 0, (
+        "the shipped Accept is not the four comma-joined media types crane sends: "
+        + right_accept.stdout
+        + right_accept.stderr
+    )
+
+    # The bearer: demanding the exact token the stub's own token endpoint issued must *pass*,
+    # which is what shows the workflow forwards that token and not something else...
+    right_bearer = _run(
+        tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REQUIRE_BEARER="Bearer anon-xyz"
+    )
+    assert right_bearer.returncode == 0, right_bearer.stdout + right_bearer.stderr
+    # ...and demanding any other value must fail, which is what shows the check is live. A 401 on
+    # the real tag *is* the private-package case, so here the visibility remedy is the right one.
+    wrong_bearer = _run(
+        tmp_path,
+        tag="sha-abc1234",
+        REAL_TAG="sha-abc1234",
+        REQUIRE_BEARER="Bearer not-the-anonymous-one",
+    )
+    assert wrong_bearer.returncode != 0, "an unauthorised manifest request must not pass"
+    assert "Change visibility" in wrong_bearer.stderr
+
+
+def test_a_throttled_registry_is_neither_a_refusal_nor_a_visibility_problem(
+    tmp_path: Path,
+) -> None:
+    """408 and 429 are 4xx that say nothing about this package, and #95's wrong-remedy item.
+
+    GHCR rate-limits anonymous pulls and this job makes two of them, so a 429 is a realistic
+    answer rather than a hypothetical. Before this change `answered-4*` accepted it as the
+    control's refusal, and the real pull's `else` branch told the operator to make the package
+    public -- the same wrong-remedy defect #94 fixed for the token leg and the 5xx leg, one status
+    over. A 408 is the same case. Neither is a false green (the job fails either way, and since
+    #94 the status is in the message), so what is wrong is only the suggested fix -- which is
+    enough, because an operator who follows it makes a private-by-nobody package public for
+    nothing and still has a throttled runner.
+    """
+    for status in ("429", "408"):
+        # The control: it must refuse to treat a throttle as the refusal it exists to hear.
+        # (The same loop shape covers 400/406 in the test below.)
+        control = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", MISSING_STATUS=status)
+        assert control.returncode != 0, f"a {status} control must not pass"
+        assert f"'answered-{status}'" in control.stdout
+        assert "throttled or timed out" in control.stdout
+        assert "a nonexistent tag is refused" not in control.stdout, (
+            f"a {status} was accepted as the control's refusal"
+        )
+        assert "Change visibility" not in control.stdout + control.stderr
+
+        # The real tag, after a control that heard its 404: the re-run branch, not the visibility
+        # branch. This is the leg that reaches the wrong remedy, so it is the one that matters.
+        real = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS=status)
+        assert real.returncode != 0
+        assert "a nonexistent tag is refused" in real.stdout, "the control should have passed"
+        assert f"returned {status}" in real.stderr
+        assert "re-run the job" in real.stderr
+        assert "Change visibility" not in real.stderr, (
+            f"a {status} is the registry declining to answer, not a private package"
+        )
+
+
+def test_a_request_the_registry_rejects_blames_the_request_and_not_the_package(
+    tmp_path: Path,
+) -> None:
+    """The real pull's own `answered-400|answered-406` arm, which the first review found dead.
+
+    Deleting the arm, or moving it below the `*)` catch-all, left the suite at 22 passed while a
+    real-tag 406 drew `could not be read without credentials ... Change visibility` -- the exact
+    wrong remedy the arm was added to prevent. That is the negative-control-shadowing shape that
+    made the `manifest-sent` and `answered-5*` branches unreachable in #94, one leg over: the
+    control asks for `sha-0000000` through the same `fetch`, so anything that answers for every
+    ref is caught there and never reaches this leg. What reaches it is a status the *real tag*
+    alone returns, which is what `REAL_STATUS` is for.
+
+    400 is in the arm because it is reachable, which the first review established against this
+    PR's own claim that it was not: the resolve step validates the tag's **character set**
+    (`*[!A-Za-z0-9._-]*`), not the OCI tag grammar, so a dispatched `-x`, `.x` or 200-character
+    tag is accepted and the registry answers `TAG_INVALID`. Write access only, like the rest of
+    the dispatch input's reach, and a wrong remedy rather than a false green -- but live.
+    """
+    for status in ("406", "400"):
+        # The control first, as the throttle test does: a status that says the request was
+        # rejected is not the refusal the control exists to hear, so it must stop the job rather
+        # than pass it on. Pinning this half was the re-review's second finding -- folding the
+        # `400` out of the control's arm left the file green, because only the 406 half was
+        # reached. (A control 400 is not reachable from this workflow's own request, whose ref is
+        # the hard-coded `sha-0000000`; it is the arm's symmetry that is worth holding.)
+        control = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", MISSING_STATUS=status)
+        assert control.returncode != 0, f"a {status} control must not pass"
+        assert f"'answered-{status}'" in control.stdout
+        assert "rejected the negative control's own request" in control.stdout
+        assert "a nonexistent tag is refused" not in control.stdout, (
+            f"a {status} was accepted as the control's refusal"
+        )
+        assert "Change visibility" not in control.stdout + control.stderr
+
+        rejected = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS=status)
+        assert rejected.returncode != 0, f"a {status} must not pass"
+        assert "a nonexistent tag is refused" in rejected.stdout, "the control should have passed"
+        assert "rejected this job's own request" in rejected.stderr
+        assert f"({status})" in rejected.stderr, "the status must be in the message"
+        assert "Change visibility" not in rejected.stderr, (
+            f"a {status} is this job's request being wrong, not the package being private"
+        )
+        assert "do not re-run unchanged" in rejected.stderr, (
+            f"re-running cannot fix a {status}, unlike a throttle or a 5xx"
+        )
+        # The arm has to be the one that answered, not the catch-all reached by fall-through.
+        assert "could not be read without credentials" not in rejected.stderr
+        # And the step must stop here rather than carrying on into the platform check, whose
+        # message ("no linux/arm64 manifest") would be the last line of the log and a lie.
+        assert "no linux/arm64 manifest" not in rejected.stdout + rejected.stderr
+
+
 def test_the_request_the_workflow_sends_is_the_one_crane_sends() -> None:
     """Three properties of the request that only the shipped text can show.
 
@@ -701,11 +958,18 @@ def test_the_request_the_workflow_sends_is_the_one_crane_sends() -> None:
     nothing. `--max-time` is what turns a hung registry into a failure rather than a job that sits
     until the 10-minute timeout with no diagnosis.
     """
-    pull = _step_script(PULL)
+    pull = _step_directives(PULL)
     assert "-w '%{http_code}'" in pull, (
         "the status is what tells a refusal from silence; without it the phase cannot be written"
     )
-    assert pull.count("--max-time 30") == 2, "both requests must time out rather than hang"
+    # The *numbers* are read and compared, rather than a literal counted: `count("--max-time
+    # 30") == 2` admitted `--max-time 3000`, because the longer literal contains the shorter one,
+    # and 50 minutes against a 10-minute job timeout makes the timeout decorative (#95). A
+    # negative lookahead would also work, but it is one token whose deletion nothing would catch;
+    # this cannot admit a longer number in the first place, and it also pins the count.
+    assert re.findall(r"--max-time (\d+)", pull) == ["30", "30"], (
+        "both requests must time out, and in 30 seconds each"
+    )
     assert 'accept="${accept},' in pull and pull.count('accept="${accept},') == 3, (
         "the four media types must be sent as one comma-joined Accept header, as crane sends them"
     )
