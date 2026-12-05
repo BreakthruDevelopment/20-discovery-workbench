@@ -118,6 +118,9 @@ for index in "${!args[@]}"; do
   case "${args[index]}" in
     -o) out="${args[index+1]}" ;;
     -w) want_code="${args[index+1]}" ;;
+    # `-H` only: curl's `--header` would read as an unknown argument and leave both headers
+    # empty, which fails closed (406 and 401) rather than passing. Worth knowing before someone
+    # "tidies" the workflow into long options and reads the result as a private package.
     -H)
       header="${args[index+1]}"
       case "$header" in
@@ -780,12 +783,36 @@ def test_the_shipped_accept_and_bearer_are_enforced_rather_than_asserted(tmp_pat
         REQUIRE_ACCEPT="application/vnd.oci.image.index.v1+json",
     )
     assert wrong_accept.returncode != 0, "a request the registry cannot serve must not pass"
-    assert "not acceptable to ghcr.io" in wrong_accept.stdout
+    assert "rejected the negative control's own request" in wrong_accept.stdout
+    assert "'answered-406'" in wrong_accept.stdout
     assert "a nonexistent tag is refused" not in wrong_accept.stdout, (
         "a 406 was accepted as the control's refusal, so the pull below proved nothing"
     )
     assert "Change visibility" not in wrong_accept.stdout + wrong_accept.stderr, (
         "a 406 is this job's own request being wrong, not the package being private"
+    )
+
+    # ...and demanding exactly the four media types must *pass*. This is the half the first
+    # review of this PR found missing, and it is the one that pins the shipped list: the two
+    # assertions above exercise the knob, so gutting the stub's *default* comparison -- which is
+    # what the file's other twenty tests lean on -- left them green. Measured: both
+    # `[[ -n "${REQUIRE_ACCEPT:-}" && ... ]]` and `"${REQUIRE_ACCEPT:-$accept_sent}"`, each with
+    # a junk media type in the workflow's chain, passed 22/22 before this case existed.
+    right_accept = _run(
+        tmp_path,
+        tag="sha-abc1234",
+        REAL_TAG="sha-abc1234",
+        REQUIRE_ACCEPT=(
+            "application/vnd.oci.image.index.v1+json,"
+            "application/vnd.docker.distribution.manifest.list.v2+json,"
+            "application/vnd.oci.image.manifest.v1+json,"
+            "application/vnd.docker.distribution.manifest.v2+json"
+        ),
+    )
+    assert right_accept.returncode == 0, (
+        "the shipped Accept is not the four comma-joined media types crane sends: "
+        + right_accept.stdout
+        + right_accept.stderr
     )
 
     # The bearer: demanding the exact token the stub's own token endpoint issued must *pass*,
@@ -822,6 +849,7 @@ def test_a_throttled_registry_is_neither_a_refusal_nor_a_visibility_problem(
     """
     for status in ("429", "408"):
         # The control: it must refuse to treat a throttle as the refusal it exists to hear.
+        # (The same loop shape covers 400/406 in the test below.)
         control = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", MISSING_STATUS=status)
         assert control.returncode != 0, f"a {status} control must not pass"
         assert f"'answered-{status}'" in control.stdout
@@ -843,6 +871,44 @@ def test_a_throttled_registry_is_neither_a_refusal_nor_a_visibility_problem(
         )
 
 
+def test_a_request_the_registry_rejects_blames_the_request_and_not_the_package(
+    tmp_path: Path,
+) -> None:
+    """The real pull's own `answered-400|answered-406` arm, which the first review found dead.
+
+    Deleting the arm, or moving it below the `*)` catch-all, left the suite at 22 passed while a
+    real-tag 406 drew `could not be read without credentials ... Change visibility` -- the exact
+    wrong remedy the arm was added to prevent. That is the negative-control-shadowing shape that
+    made the `manifest-sent` and `answered-5*` branches unreachable in #94, one leg over: the
+    control asks for `sha-0000000` through the same `fetch`, so anything that answers for every
+    ref is caught there and never reaches this leg. What reaches it is a status the *real tag*
+    alone returns, which is what `REAL_STATUS` is for.
+
+    400 is in the arm because it is reachable, which the first review established against this
+    PR's own claim that it was not: the resolve step validates the tag's **character set**
+    (`*[!A-Za-z0-9._-]*`), not the OCI tag grammar, so a dispatched `-x`, `.x` or 200-character
+    tag is accepted and the registry answers `TAG_INVALID`. Write access only, like the rest of
+    the dispatch input's reach, and a wrong remedy rather than a false green -- but live.
+    """
+    for status in ("406", "400"):
+        rejected = _run(tmp_path, tag="sha-abc1234", REAL_TAG="sha-abc1234", REAL_STATUS=status)
+        assert rejected.returncode != 0, f"a {status} must not pass"
+        assert "a nonexistent tag is refused" in rejected.stdout, "the control should have passed"
+        assert "rejected this job's own request" in rejected.stderr
+        assert f"({status})" in rejected.stderr, "the status must be in the message"
+        assert "Change visibility" not in rejected.stderr, (
+            f"a {status} is this job's request being wrong, not the package being private"
+        )
+        assert "do not re-run unchanged" in rejected.stderr, (
+            f"re-running cannot fix a {status}, unlike a throttle or a 5xx"
+        )
+        # The arm has to be the one that answered, not the catch-all reached by fall-through.
+        assert "could not be read without credentials" not in rejected.stderr
+        # And the step must stop here rather than carrying on into the platform check, whose
+        # message ("no linux/arm64 manifest") would be the last line of the log and a lie.
+        assert "no linux/arm64 manifest" not in rejected.stdout + rejected.stderr
+
+
 def test_the_request_the_workflow_sends_is_the_one_crane_sends() -> None:
     """Three properties of the request that only the shipped text can show.
 
@@ -857,11 +923,13 @@ def test_the_request_the_workflow_sends_is_the_one_crane_sends() -> None:
     assert "-w '%{http_code}'" in pull, (
         "the status is what tells a refusal from silence; without it the phase cannot be written"
     )
-    # `(?!\d)` because a substring count accepted a *longer* number: `--max-time 3000` contains
-    # `--max-time 30`, and 50 minutes against a 10-minute job timeout makes the timeout
-    # decorative, so the assertion that was meant to pin 30 seconds admitted it (#95).
-    assert len(re.findall(r"--max-time 30(?!\d)", pull)) == 2, (
-        "both requests must time out, and in 30 seconds -- a longer number contains the literal"
+    # The *numbers* are read and compared, rather than a literal counted: `count("--max-time
+    # 30") == 2` admitted `--max-time 3000`, because the longer literal contains the shorter one,
+    # and 50 minutes against a 10-minute job timeout makes the timeout decorative (#95). A
+    # negative lookahead would also work, but it is one token whose deletion nothing would catch;
+    # this cannot admit a longer number in the first place, and it also pins the count.
+    assert re.findall(r"--max-time (\d+)", pull) == ["30", "30"], (
+        "both requests must time out, and in 30 seconds each"
     )
     assert 'accept="${accept},' in pull and pull.count('accept="${accept},') == 3, (
         "the four media types must be sent as one comma-joined Accept header, as crane sends them"
