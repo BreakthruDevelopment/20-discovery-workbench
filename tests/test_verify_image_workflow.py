@@ -247,8 +247,16 @@ def _run(tmp_path: Path, *, tag: str = "", **registry: str) -> subprocess.Comple
     # The knobs that assert a *failure* are self-checking -- a typo makes the job pass and the
     # assertion fire -- but `right_accept` and `right_bearer` assert a *pass*, so for those a
     # typo is indistinguishable from the thing they prove.
+    #
+    # Matched as a shell *expansion*, not as a substring (#97). `knob in STUB_CURL` is satisfied
+    # by any prefix of a real knob, and every knob has one: `REQUIRE_ACCEP` passed while doing
+    # nothing, so the check caught an added letter but not a dropped one -- and with the default
+    # comparison gutted and a junk media type in the workflow's chain, that was #95 item 1 back
+    # at 23 passed. `${KNOB:-...}` or `${KNOB}` is how the stub actually reads one, so requiring
+    # the `${` and the delimiter admits neither a prefix nor a name that appears only in the
+    # stub's comment block (where `EMPTY_TOKEN` and `TOKEN_DEAD` are named as rejected spellings).
     for knob in registry:
-        assert knob in STUB_CURL, (
+        assert re.search(rf"\$\{{{re.escape(knob)}[:}}]", STUB_CURL), (
             f"{knob!r} is not a knob the stub reads, so the test asking for it proves nothing"
         )
 
@@ -622,13 +630,19 @@ def test_the_helpers_this_file_leans_on_cannot_be_quietly_gutted(tmp_path: Path)
 
     # And `_run` refuses a knob the stub does not read, which is what makes a mistyped knob a
     # failure rather than a vacuous test. The assertion fires before any subprocess starts, so
-    # this probe runs nothing.
-    try:
-        _run(tmp_path, tag="sha-abc1234", NOT_A_KNOB_THE_STUB_READS="1")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("_run no longer refuses a knob the stub does not read")
+    # these probes run nothing.
+    #
+    # Two of them, because the two ways of writing the check differ on the second. `REQUIRE_ACCEP`
+    # is a *prefix* of a real knob, so the substring form this replaced (`knob in STUB_CURL`)
+    # accepts it -- which is #97: a dropped letter passed while doing nothing. Probing with an
+    # unrelated name alone cannot tell the two forms apart, so reverting to the weaker one was
+    # green. Probing with a prefix pins the form itself.
+    for absent in ("NOT_A_KNOB_THE_STUB_READS", "REQUIRE_ACCEP"):
+        try:
+            _run(tmp_path, tag="sha-abc1234", **{absent: "1"})
+        except AssertionError:
+            continue
+        raise AssertionError(f"_run no longer refuses {absent!r}, a knob the stub does not read")
 
 
 def test_a_control_that_got_no_reply_is_not_a_refusal(tmp_path: Path) -> None:
