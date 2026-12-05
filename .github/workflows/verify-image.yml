@@ -173,9 +173,27 @@ jobs:
           fi
           # ...and it refused it for the right reason. A 4xx is the registry saying no, which is
           # the only refusal that says anything about this package. Anything else -- a token
-          # outage, no reply at all, a 5xx -- is this job failing to ask, and a control that
-          # cannot tell those apart passes on silence.
+          # outage, no reply at all, a 5xx, a throttle -- is this job failing to ask, and a
+          # control that cannot tell those apart passes on silence.
+          # 408 and 429 are 4xx the registry sends when it declines to answer rather than when
+          # it refuses this tag: GHCR rate-limits anonymous pulls, and this job makes two of them.
+          # They are listed before `answered-4*` because `case` takes the first matching pattern.
           case "$(cat "$phase")" in
+            answered-406)
+              echo "::error::the negative control's own request was not acceptable to ghcr.io"
+              echo "(406): the Accept header this job sends names no manifest media type the"
+              echo "registry can serve. That is a bug in this workflow, not a statement about"
+              echo "ghcr.io/${REPO}, and re-running will not change it. Fix the Accept list."
+              exit 1
+              ;;
+            answered-408|answered-429)
+              echo "::error::the negative control was throttled or timed out by the registry"
+              echo "(got '$(cat "$phase")'), so it proves nothing about ghcr.io/${REPO}. GHCR"
+              echo "rate-limits anonymous pulls, and a 408 or 429 is the registry declining to"
+              echo "answer, not a refusal of this tag. This is the registry or this runner's"
+              echo "network, not the package's visibility. Re-run the job."
+              exit 1
+              ;;
             answered-4*) ;;
             *)
               echo "::error::the negative control did not hear a refusal (got"
@@ -193,7 +211,8 @@ jobs:
           # empty and 401, 403 and 404 would otherwise read alike in the log (#94 review).
           if ! manifest=$(fetch "${TAG}" 2>/tmp/pull.err); then
             reached=$(cat "$phase")
-            if [ "$reached" = token ]; then
+            case "$reached" in
+            token)
               {
                 echo "::error::no anonymous pull token could be obtained from ghcr.io/token."
                 echo "This says nothing about ghcr.io/${REPO}:${TAG}: the request that would"
@@ -201,20 +220,34 @@ jobs:
                 echo "the strength of this -- re-run the job, and if it persists the registry"
                 echo "or this runner's network is the thing to look at."
               } >&2
-            elif [ "$reached" = manifest-sent ]; then
+              ;;
+            manifest-sent)
               {
                 echo "::error::ghcr.io answered nothing for ${REPO}:${TAG} -- the manifest"
                 echo "request got no reply at all (timeout or a dropped connection), so this"
                 echo "is not a statement about the package. Do NOT change the package's"
                 echo "visibility on the strength of this; re-run the job."
               } >&2
-            elif [ "${reached#answered-5}" != "$reached" ]; then
+              ;;
+            answered-406)
+              {
+                echo "::error::ghcr.io would not serve ${REPO}:${TAG} to this request (406)."
+                echo "The Accept header this job sends names no manifest media type the"
+                echo "registry can serve, so this is a bug in this workflow rather than"
+                echo "anything about the package. Do NOT change the package's visibility, and"
+                echo "do not re-run: fix the Accept list."
+              } >&2
+              ;;
+            answered-5*|answered-408|answered-429)
               {
                 echo "::error::ghcr.io returned ${reached#answered-} for ${REPO}:${TAG}."
-                echo "A 5xx is the registry failing, not this package being private. Do NOT"
-                echo "change the package's visibility on the strength of this; re-run the job."
+                echo "A 5xx is the registry failing, and a 408 or 429 is it timing out or"
+                echo "rate-limiting this runner's anonymous pull. None of the three is this"
+                echo "package being private. Do NOT change the package's visibility on the"
+                echo "strength of this; re-run the job."
               } >&2
-            else
+              ;;
+            *)
               {
                 echo "::error::ghcr.io/${REPO}:${TAG} could not be read without credentials"
                 echo "(the registry answered ${reached#answered-})."
@@ -223,7 +256,8 @@ jobs:
                 echo "Until then the AWS deploy aborts at 'crane copy', before the apply, for"
                 echo "every app in apps.yaml and not only this one."
               } >&2
-            fi
+              ;;
+            esac
             sed -e 's/^/    /' /tmp/pull.err >&2 || true
             exit 1
           fi
