@@ -566,8 +566,8 @@ def test_the_checkout_keeps_no_token_and_can_reach_the_pinned_commit() -> None:
     assert re.search(r"^          persist-credentials: false$", directives, re.MULTILINE)
 
 
-#: The only trigger this job may carry. `workflow_dispatch` is not in the list below because it
-#: *is* the person asking.
+#: The only trigger this job may carry: `workflow_dispatch` *is* the person asking, which is why
+#: it is the one name here and the one name absent from `UNASKED_TRIGGERS` below.
 ALLOWED_TRIGGERS = frozenset({"workflow_dispatch"})
 
 #: Triggers worth naming in the sabotages below. Not the guard's input, deliberately (#102):
@@ -599,13 +599,20 @@ def _triggers(directives: str) -> list[str]:
 
     The slice is `on:` to `permissions:`, and only two-space keys count, so `inputs:` and the
     input names nested under `workflow_dispatch:` are not triggers and a word in the header's
-    prose or a step's `if:` further down is not one either. Quote-tolerant: `"push":` is the
-    same key as `push:`.
+    prose or a step's `if:` further down is not one either.
+
+    Quote-tolerant in both styles, because YAML quoting a key does not change it and GitHub
+    fires on `'push':` exactly as on `push:`. The #103 review measured that as the one route
+    left to a vacuous guard: with only `"` tolerated, `  "push":` failed the guard and
+    `  'push':` passed it. The backreference requires the same quote on both sides, so a
+    stray quote is not silently read as part of a key.
     """
     on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
     return [
-        match.group(1)
-        for match in re.finditer(r'^  "?([A-Za-z_][A-Za-z_0-9]*)"?\s*:', on_block, re.MULTILINE)
+        match.group(2)
+        for match in re.finditer(
+            r"""^  (['"]?)([A-Za-z_][A-Za-z_0-9]*)\1\s*:""", on_block, re.MULTILINE
+        )
     ]
 
 
@@ -633,7 +640,8 @@ def test_the_job_never_fires_on_its_own() -> None:
     date: anything but `workflow_dispatch` fails, including a trigger that does not exist yet.
     """
     directives = _directives()
-    assert _unasked_triggers(directives) == [], "these would smoke production unasked"
+    unasked = _unasked_triggers(directives)
+    assert unasked == [], f"these `on:` keys would smoke production unasked: {unasked}"
     # Positive half: without it, a parse that silently returned nothing -- the `on:` block
     # reindented, the key regex broken -- would satisfy the line above having read no keys.
     assert _triggers(directives) == ["workflow_dispatch"]
@@ -651,3 +659,19 @@ def test_a_second_trigger_is_caught_whatever_it_is_called(trigger: str) -> None:
     assert sabotaged != _directives(), "the sabotage did not apply, so it proves nothing"
     assert _unasked_triggers(sabotaged) == [trigger]
     assert _triggers(sabotaged) == [trigger, "workflow_dispatch"]
+
+
+@pytest.mark.parametrize("key", ("push:", '"push":', "'push':"))
+def test_quoting_a_trigger_key_does_not_hide_it(key: str) -> None:
+    """A trigger must not be smuggled past the guard by quoting its key.
+
+    The #103 review measured this as the one route left to a vacuous guard: the key pattern
+    tolerated `"` and not `'`, so `  "push":` in the `on:` block failed the guard while
+    `  'push':` **passed** it -- and `yaml.safe_load` reads both as the key `push`, so GitHub
+    would have smoked production on every push with the suite green. Three cases rather than
+    one, so the bare form cannot regress while the quoted ones are watched.
+    """
+    sabotaged = _directives().replace("\non:\n", f"\non:\n  {key}\n", 1)
+    assert sabotaged != _directives(), "the sabotage did not apply, so it proves nothing"
+    assert _unasked_triggers(sabotaged) == ["push"]
+    assert _triggers(sabotaged) == ["push", "workflow_dispatch"]
