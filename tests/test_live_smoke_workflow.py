@@ -611,13 +611,21 @@ def _triggers(directives: str) -> list[str]:
     left to a vacuous guard: with only `"` tolerated, `  "push":` failed the guard and
     `  'push':` passed it. The backreference requires the same quote on both sides.
 
-    The slice runs from `on:` to the next top-level key, whatever that is. It named
+    The slice runs from `on:` to the next line at column zero, whatever key that is. It named
     `permissions:` until #104, which coupled the guard to the order of three unrelated blocks:
-    move `permissions:` below `jobs:` -- valid YAML, the same workflow -- and the slice ran on
-    through `concurrency:` into the job, where keys sit at the same two-space indent as a
-    trigger. Measured on the shipped file: `['workflow_dispatch', 'group']`, picking up
-    `concurrency:`'s `group:`. That direction fails loudly rather than passing, but it fails an
-    honest edit, and the fix costs one regex.
+    move `permissions:` after `concurrency:` -- the same mapping, reordered -- and the slice ran
+    on through `concurrency:`, whose `group:` sits at a trigger's indent. Measured on the shipped
+    file: `['workflow_dispatch', 'group']`. That direction fails loudly rather than passing, but
+    it fails an honest edit.
+
+    A column-zero line is only the *next key* if the block is in block style, which is why flow
+    style is refused rather than read. The #105 review measured the hole: write an input as a
+    flow mapping whose line break lands at column zero and the slice ends there, so a `push:`
+    below it is never seen -- `yaml.safe_load` said `['workflow_dispatch', 'push']` while this
+    returned `['workflow_dispatch']` and all 41 tests passed. The permissions-bounded slice
+    caught that one, so the bound had traded a loud false positive for a silent false negative,
+    which is this repo's recurring defect inside the guard built to refuse it. Both are now
+    refused: a flow indicator in the block is a diagnosis, not a parse.
     """
     _, found, rest = directives.partition("\non:")
     # Asserted, not indexed: `[1]` on a failed split raises `IndexError` from inside a helper
@@ -626,6 +634,15 @@ def _triggers(directives: str) -> list[str]:
     assert found, "the workflow has no top-level `on:` key, so no trigger can be read from it"
     next_top_level = re.search(r"^\S", rest, re.MULTILINE)
     on_block = rest[: next_top_level.start()] if next_top_level else rest
+    # The flow indicator has to be looked for inside the slice as cut, not in the whole file:
+    # the `{` that opens a flow mapping always precedes the continuation line that ends the
+    # slice early, so it is inside this text whenever the truncation it causes is (#105).
+    flow = re.search(r"[\[{]", on_block)
+    assert flow is None, (
+        "the `on:` block uses YAML flow style, which this reader cannot follow: a flow line "
+        "break at column zero would end the block early and hide every trigger below it. "
+        "Rewrite the block in block style, or read it with a YAML parser (see #104)."
+    )
     return [
         match.group(2)
         for match in re.finditer(
@@ -698,22 +715,63 @@ def test_quoting_a_trigger_key_does_not_hide_it(key: str) -> None:
 def test_the_on_block_ends_at_the_next_top_level_key_whatever_it_is() -> None:
     """The slice must not depend on `permissions:` being the block that follows `on:`.
 
-    Moving `permissions:` below `jobs:` is valid YAML and the same workflow, but it used to run
-    the slice on through `concurrency:` and into the job, whose keys sit at the same two-space
-    indent as a trigger (#104). Measured against the shipped file with the old slice:
-    `_triggers` returned `['workflow_dispatch', 'group']` -- `concurrency:`'s `group:` read as
-    an event -- so the guard failed an honest edit. Hence also the second assertion below: the
-    slice ending sooner must not be a hole dressed up as tolerance.
+    Moving `permissions:` after `concurrency:` reorders a mapping's top-level keys, which YAML
+    treats as the same mapping and GitHub as the same workflow. The old slice ran on through
+    `concurrency:`, whose `group:` sits at a trigger's two-space indent: measured against the
+    shipped file, `_triggers` returned `['workflow_dispatch', 'group']`, so the guard failed an
+    honest edit (#104).
+
+    (The first version of this test moved `permissions:` below `jobs:\n`, which reparents the
+    job under it and leaves `jobs:` null -- it parses, but it is not the same workflow, and the
+    #105 review was right to call that a false equivalence in a PR about false claims. The
+    measurement was unaffected; the claim was not true.)
     """
     directives = _directives()
     permissions = "permissions:\n  contents: read\n"
     assert permissions in directives, "the workflow's permissions block is not where expected"
-    moved = directives.replace(permissions, "", 1).replace("jobs:\n", f"jobs:\n{permissions}", 1)
+    moved = directives.replace(permissions, "", 1).replace(
+        "\njobs:\n", f"\n{permissions}\njobs:\n", 1
+    )
     assert moved != directives, "the sabotage did not apply, so it proves nothing"
     assert _triggers(moved) == ["workflow_dispatch"]
     assert _unasked_triggers(moved) == []
-    # And the guard still bites on the moved file, so this is not a hole dressed as tolerance.
-    assert _unasked_triggers(moved.replace("\non:\n", "\non:\n  push:\n", 1)) == ["push"]
+
+    # The slice ending sooner must not be a hole dressed as tolerance, so the probe goes in at
+    # both ends of the block. The #105 review measured why the top alone is not enough: with
+    # the slice cut to its first three lines, a `push:` added at the *end* of the block was
+    # invisible and all 41 tests still passed while the workflow genuinely fired on push.
+    at_the_top = moved.replace("\non:\n", "\non:\n  push:\n", 1)
+    # In `moved`, `concurrency:` is what follows the block, so that is where its end is.
+    at_the_end = moved.replace("\nconcurrency:\n", "\n  push:\nconcurrency:\n", 1)
+    for probe, where in ((at_the_top, "top"), (at_the_end, "end")):
+        assert probe != moved, f"the {where} probe did not apply, so it proves nothing"
+        assert _unasked_triggers(probe) == ["push"], f"a trigger at the {where} went unseen"
+
+
+def test_a_flow_style_on_block_is_refused_rather_than_half_read() -> None:
+    r"""The silent-pass mode the `^\S` bound would otherwise have introduced (#105 review).
+
+    An input written as a flow mapping whose line break lands at column zero ends the slice
+    there, so every trigger below it is invisible: measured on the shipped file, `yaml.safe_load`
+    read `['workflow_dispatch', 'push']` while `_triggers` read `['workflow_dispatch']` and the
+    whole module passed. A guard that cannot see the trigger it exists to refuse is this repo's
+    recurring defect, so flow style in the block is now a diagnosis rather than a parse -- the
+    one shape that could end the slice early and the only one that stays valid YAML (`---`,
+    `...` and a bare word at column zero all make the file invalid).
+    """
+    flow = '      url: {description: "Base URL to smoke.", required: false,\ntype: string}\n'
+    sabotaged = _directives().replace(
+        '      url:\n        description: "Base URL to smoke. Default: the domain apps.yaml '
+        'gives app 20."\n        required: false\n        type: string\n',
+        flow,
+        1,
+    )
+    assert sabotaged != _directives(), "the sabotage did not apply, so it proves nothing"
+    with_trigger = sabotaged.replace("type: string}\n", "type: string}\n  push:\n", 1)
+    assert with_trigger != sabotaged, "the trigger was not added, so this proves nothing"
+    for shape in (sabotaged, with_trigger):
+        with pytest.raises(AssertionError, match="uses YAML flow style"):
+            _triggers(shape)
 
 
 def test_a_workflow_with_no_readable_on_key_is_named_rather_than_crashed_on() -> None:
