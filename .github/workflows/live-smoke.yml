@@ -27,8 +27,9 @@
 # the control is the first thing that runs and why it matches the refusal's text rather than
 # merely a non-zero exit -- an unreachable app is also non-zero, and that is not a refusal.
 #
-# Read-only against production: three GETs per run (`/healthz`, `/api/health`, `/`), no secrets,
-# no credentials, and `workflow_dispatch` only, so it never fires on its own.
+# Read-only against production: four GETs per run -- the negative control's `/healthz`, then the
+# real run's `/healthz`, `/api/health` and `/` -- no secrets, no credentials, and
+# `workflow_dispatch` only, so it never fires on its own.
 name: Live smoke
 
 on:
@@ -94,25 +95,47 @@ jobs:
           tag=$(awk '$1 == "tag" { print $2 }' <<<"$entry")
           domain=$(awk '$1 == "domain" { print $2 }' <<<"$entry")
 
-          # An empty parse must stop the job, and this is the one place that is easy to get
-          # wrong: `smoke.sh` treats a missing `--build` as "report which build answered" and
-          # exits 0: so a rename of the entry, or a reindent of `apps.yaml`, would otherwise
-          # hand the real run below an empty `--build`, and the job would go green having
-          # checked nothing. That is the inert check this repo keeps finding, one layer up.
-          if [ -z "$tag" ] || [ -z "$domain" ]; then
-            echo "::error::no 'tag' and 'domain' for an app named '${app_name}' in"
-            echo "${apps_yaml_url}. If the entry was renamed, pass the tag and URL as dispatch"
-            echo "inputs and fix this default; do NOT read an empty parse as a healthy app."
-            exit 1
-          fi
-          if [ "$domain" = "null" ]; then
-            echo "::error::app '${app_name}' has 'domain: null' in apps.yaml, so it answers on"
-            echo "a cloud-default URL this job cannot derive. Pass it as the 'url' input."
-            exit 1
-          fi
+          # The parse supplies the DEFAULTS, so an input is applied first and the parse is
+          # required only where no input replaced it. The order matters and the first version of
+          # this file had it wrong: both guards below sat above these two lines, so a renamed
+          # entry or a `domain: null` was refused *even when the operator passed the very inputs
+          # the error told them to pass* -- a guard that refuses the recovery its own message
+          # names, which would leave no way to run the live smoke at all. Found by review and by
+          # Codex independently on #101.
+          url=${INPUT_URL:-}
+          build=${INPUT_BUILD:-}
 
-          url=${INPUT_URL:-https://${domain}}
-          build=${INPUT_BUILD:-$tag}
+          # An empty expectation must stop the job, and this is the one place that is easy to get
+          # wrong: `smoke.sh` treats a missing `--build` as "report which build answered" and
+          # exits 0 -- measured, not assumed -- so a rename of the entry, or a reindent of
+          # `apps.yaml`, would otherwise hand the real run below an empty `--build` and the job
+          # would go green having checked nothing. That is the inert check this repo keeps
+          # finding, one layer up. The guard is on the EFFECTIVE value rather than on the parse,
+          # which is both why an input can rescue a rename and why nothing downstream can be
+          # empty: `build` is non-empty past this point or the job is over.
+          if [ -z "$build" ]; then
+            if [ -z "$tag" ]; then
+              echo "::error::no 'tag' for an app named '${app_name}' in ${apps_yaml_url}, and no"
+              echo "'build' input to stand in for it. If the entry was renamed, dispatch again"
+              echo "with 'build' (and 'url') set, and fix the default in this workflow; do NOT"
+              echo "read an empty parse as a healthy app."
+              exit 1
+            fi
+            build=$tag
+          fi
+          if [ -z "$url" ]; then
+            if [ -z "$domain" ]; then
+              echo "::error::no 'domain' for an app named '${app_name}' in ${apps_yaml_url}, and"
+              echo "no 'url' input to stand in for it. Dispatch again with 'url' set."
+              exit 1
+            fi
+            if [ "$domain" = "null" ]; then
+              echo "::error::app '${app_name}' has 'domain: null' in apps.yaml, so it answers on"
+              echo "a cloud-default URL this job cannot derive. Dispatch again with 'url' set."
+              exit 1
+            fi
+            url=https://${domain}
+          fi
 
           # Validated, not trusted. These three reach `$GITHUB_ENV`, where a newline would write
           # an environment line of someone else's choosing for every later step; they also reach
@@ -159,6 +182,9 @@ jobs:
           # The deployed revision is almost never the tip, so the tag's commit has to be
           # reachable: a shallow clone of the default branch would not contain it.
           fetch-depth: 0
+          # The next step checks out a revision the dispatcher chose and this job then executes
+          # a script from it. Nothing here needs a token afterwards, so it does not keep one.
+          persist-credentials: false
 
       - name: Check out the revision the tag names
         run: |
@@ -172,7 +198,17 @@ jobs:
             echo "from a commit that is not on this branch, say so rather than smoking the tip."
             exit 1
           fi
-          test -f workbench/cli/exam_coverage.txt
+          # The one guard on `smoke.sh`'s documented fail-open branch: with no committed map
+          # beside the script it checks statement ids only, and a stale map passes that branch.
+          if [ ! -f workbench/cli/exam_coverage.txt ]; then
+            echo "::error::no workbench/cli/exam_coverage.txt at ${SMOKE_REF}, so smoke.sh would"
+            echo "fall back to checking statement ids only -- a branch a stale map passes."
+            exit 1
+          fi
+          # Worth being explicit about which half comes from where: the `run:` scripts in this
+          # file are the dispatched ref's, while `scripts/smoke.sh` and the map compared against
+          # are the pinned revision's. A pin older than #22 serves no `build:` line and fails
+          # loudly at the control guard below rather than passing.
           echo "checked out $(git rev-parse HEAD) for build ${SMOKE_BUILD}"
 
       - name: Live smoke, negative control first
@@ -188,9 +224,11 @@ jobs:
             exit 1
           fi
 
-          # Dropped rather than inherited: `smoke.sh` falls back to `WB_EXPECT_BUILD` when
-          # `--build` is absent, and a value in the ambient environment would quietly decide
-          # what the control asserts. `tests/test_smoke.py` drops it for the same reason.
+          # Belt and braces, not a fix: `smoke.sh` falls back to `WB_EXPECT_BUILD` only when
+          # `--build` is absent, and both invocations below always pass `--build`, so an ambient
+          # value cannot decide what this step asserts today. It is dropped so that a later edit
+          # which stops passing `--build` fails loudly instead of silently comparing against
+          # whatever the runner happened to export. `tests/test_smoke.py` drops it too.
           unset WB_EXPECT_BUILD || true
 
           control=$(mktemp)

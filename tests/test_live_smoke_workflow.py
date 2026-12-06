@@ -227,13 +227,33 @@ def _serving(build: str, coverage: str | None = None) -> Iterator[str]:
         thread.join(timeout=5)
 
 
-def _smoke(url: str, build: str) -> subprocess.CompletedProcess[str]:
+@contextmanager
+def _serving_health(health: str) -> Iterator[str]:
+    """A stub deploy whose `/healthz` body is given verbatim, serving the committed map."""
+    handler = type(
+        "_HealthStub",
+        (_Stub,),
+        {"health": health, "coverage": map_path().read_text(encoding="utf-8")},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _smoke(url: str, build: str, summary: Path | None = None) -> subprocess.CompletedProcess[str]:
     return _run(
         _step_script(SMOKE),
         {
             "SMOKE_URL": url,
             "SMOKE_BUILD": build,
-            "GITHUB_STEP_SUMMARY": "/dev/null",
+            "GITHUB_STEP_SUMMARY": str(summary) if summary is not None else "/dev/null",
         },
     )
 
@@ -267,7 +287,48 @@ def test_a_renamed_entry_stops_the_job_instead_of_smoking_nothing(tmp_path: Path
     done, written = _resolve(tmp_path, app="discovery-workbench-renamed")
     assert done.returncode != 0, _tail(done)
     assert "SMOKE_BUILD" not in written
-    assert "do NOT read an empty parse as a healthy app" in done.stdout
+    assert "read an empty parse as a healthy app" in done.stdout
+
+
+def test_inputs_rescue_a_renamed_entry(tmp_path: Path) -> None:
+    """The guard must not refuse the recovery its own error message instructs.
+
+    The first version of this workflow ran both parse guards *above* the input overrides, so a
+    renamed entry was refused even when the operator passed the very inputs the error told them
+    to pass -- leaving no way to run the live smoke, which is the one item between app 20 and
+    `status: done`. Found by review and by Codex independently on #101.
+    """
+    done, written = _resolve(
+        tmp_path,
+        app="discovery-workbench-renamed",
+        url="https://app20.breakthruventures.ai",
+        build="sha-0b3892c",
+    )
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_URL"] == "https://app20.breakthruventures.ai"
+    assert written["SMOKE_BUILD"] == "sha-0b3892c"
+    assert written["SMOKE_REF"] == "0b3892c"
+
+
+def test_a_url_input_rescues_a_null_domain(tmp_path: Path) -> None:
+    """The other half of the same defect: `domain: null` with a `url` input must proceed."""
+    done, written = _resolve(
+        tmp_path,
+        yaml=APPS_YAML.format(tag="0b3892c", domain="null"),
+        url="https://app20.breakthruventures.ai",
+    )
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_URL"] == "https://app20.breakthruventures.ai"
+    # The tag still comes from the parse: only the URL was overridden.
+    assert written["SMOKE_BUILD"] == "sha-0b3892c"
+
+
+def test_a_build_input_alone_still_requires_a_url(tmp_path: Path) -> None:
+    """Rescuing one half must not silently leave the other empty."""
+    done, written = _resolve(tmp_path, app="discovery-workbench-renamed", build="sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert written == {}
+    assert "no 'domain' for an app named" in done.stdout
 
 
 def test_an_unreadable_apps_yaml_stops_the_job(tmp_path: Path) -> None:
@@ -302,7 +363,7 @@ def test_a_non_hex_or_short_sha_stops_the_job(tmp_path: Path) -> None:
 def test_a_null_domain_asks_for_a_url_rather_than_guessing(tmp_path: Path) -> None:
     done, _ = _resolve(tmp_path, yaml=APPS_YAML.format(tag="0b3892c", domain="null"))
     assert done.returncode != 0, _tail(done)
-    assert "Pass it as the 'url' input" in done.stdout
+    assert "Dispatch again with 'url' set" in done.stdout
 
 
 def test_dispatch_inputs_override_apps_yaml(tmp_path: Path) -> None:
@@ -326,11 +387,22 @@ def test_a_malformed_url_input_is_refused(tmp_path: Path, bad: str) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-def test_a_healthy_deploy_passes_and_the_control_ran_first() -> None:
+def test_a_healthy_deploy_passes_and_records_what_it_smoked(tmp_path: Path) -> None:
+    """Named for what it asserts: that a pass happened and what the pass was *about*.
+
+    The step summary is the only place a run says which URL it reached, and a green citing
+    #81 has to be a green against production rather than against a dispatched `url` input --
+    so the line exists to be cited, and this pins it. The ordering the control depends on is
+    asserted by the two tests below, which fail if the control stops running first.
+    """
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
     with _serving("sha-0b3892c") as url:
-        done = _smoke(url, "sha-0b3892c")
+        done = _smoke(url, "sha-0b3892c", summary=summary)
     assert done.returncode == 0, _tail(done)
     assert "a build that cannot be deployed is refused" in done.stdout
+    recorded = summary.read_text(encoding="utf-8")
+    assert url in recorded and "sha-0b3892c" in recorded, recorded
 
 
 def test_a_stale_revision_still_answering_fails() -> None:
@@ -379,3 +451,23 @@ def test_a_stale_map_fails_even_when_the_build_matches() -> None:
         done = _smoke(url, "sha-0b3892c")
     assert done.returncode != 0, _tail(done)
     assert "not this revision's committed coverage map" in done.stdout + done.stderr
+
+
+def test_a_revision_with_no_build_line_is_not_mistaken_for_a_refusal() -> None:
+    """The control must match the refusal it needs, not merely a word from `smoke.sh`'s output.
+
+    Review found this gap in the first version of these tests: loosening the control's
+    `grep -q 'not the expected '` to `'build'` passed all fifteen of them, because the only
+    negative-control case was an unreachable app, whose curl text holds no such word. A
+    revision older than #22 answers *without* a `build:` line, and `smoke.sh` says so in a
+    message that does contain "build" -- so with a loosened pattern the control would report
+    hearing a refusal that never happened. It reaches no wrong green (the real run fails on
+    the same server), but a guard that cannot tell an answer from an attempt is this repo's
+    recurring defect, and the log would assert something untrue.
+    """
+    no_build = "version: 0.1.0\nreplay: ok\nstop_reason: end_turn\n"
+    with _serving_health(no_build) as url:
+        done = _smoke(url, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "did not reach the build comparison" in done.stdout
+    assert "a build that cannot be deployed is refused" not in done.stdout
