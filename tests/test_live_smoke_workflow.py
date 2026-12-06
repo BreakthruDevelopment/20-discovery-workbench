@@ -595,19 +595,37 @@ UNASKED_TRIGGERS = (
 
 
 def _triggers(directives: str) -> list[str]:
-    """Every key of the workflow's `on:` block, in file order.
+    """The keys of the workflow's `on:` block that name an event, in file order.
 
-    The slice is `on:` to `permissions:`, and only two-space keys count, so `inputs:` and the
-    input names nested under `workflow_dispatch:` are not triggers and a word in the header's
-    prose or a step's `if:` further down is not one either.
+    Not quite "every key", which is what this said until #104: only two-space keys count, so
+    `inputs:` and the input names nested under `workflow_dispatch:` are not triggers and a word
+    in the header's prose or a step's `if:` further down is not one either -- and the name must
+    be unquoted or *evenly* quoted. A key with a quote on one side, `  push":`, is valid YAML
+    whose key is literally `push"`, and this omits it. That costs nothing, because `push"` is
+    not an event GitHub fires on, but the docstring says so rather than claiming a completeness
+    it does not have: a comment that says what is not so is what #102 was filed about, and this
+    is one of the two modules that finding landed in.
 
     Quote-tolerant in both styles, because YAML quoting a key does not change it and GitHub
     fires on `'push':` exactly as on `push:`. The #103 review measured that as the one route
     left to a vacuous guard: with only `"` tolerated, `  "push":` failed the guard and
-    `  'push':` passed it. The backreference requires the same quote on both sides, so a
-    stray quote is not silently read as part of a key.
+    `  'push':` passed it. The backreference requires the same quote on both sides.
+
+    The slice runs from `on:` to the next top-level key, whatever that is. It named
+    `permissions:` until #104, which coupled the guard to the order of three unrelated blocks:
+    move `permissions:` below `jobs:` -- valid YAML, the same workflow -- and the slice ran on
+    through `concurrency:` into the job, where keys sit at the same two-space indent as a
+    trigger. Measured on the shipped file: `['workflow_dispatch', 'group']`, picking up
+    `concurrency:`'s `group:`. That direction fails loudly rather than passing, but it fails an
+    honest edit, and the fix costs one regex.
     """
-    on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
+    _, found, rest = directives.partition("\non:")
+    # Asserted, not indexed: `[1]` on a failed split raises `IndexError` from inside a helper
+    # two frames below the test, which says nothing about what is wrong with the file (#104).
+    # Reachable by quoting the mapping key as `"on":`, which GitHub honours.
+    assert found, "the workflow has no top-level `on:` key, so no trigger can be read from it"
+    next_top_level = re.search(r"^\S", rest, re.MULTILINE)
+    on_block = rest[: next_top_level.start()] if next_top_level else rest
     return [
         match.group(2)
         for match in re.finditer(
@@ -675,3 +693,37 @@ def test_quoting_a_trigger_key_does_not_hide_it(key: str) -> None:
     assert sabotaged != _directives(), "the sabotage did not apply, so it proves nothing"
     assert _unasked_triggers(sabotaged) == ["push"]
     assert _triggers(sabotaged) == ["push", "workflow_dispatch"]
+
+
+def test_the_on_block_ends_at_the_next_top_level_key_whatever_it_is() -> None:
+    """The slice must not depend on `permissions:` being the block that follows `on:`.
+
+    Moving `permissions:` below `jobs:` is valid YAML and the same workflow, but it used to run
+    the slice on through `concurrency:` and into the job, whose keys sit at the same two-space
+    indent as a trigger (#104). Measured against the shipped file with the old slice:
+    `_triggers` returned `['workflow_dispatch', 'group']` -- `concurrency:`'s `group:` read as
+    an event -- so the guard failed an honest edit. Hence also the second assertion below: the
+    slice ending sooner must not be a hole dressed up as tolerance.
+    """
+    directives = _directives()
+    permissions = "permissions:\n  contents: read\n"
+    assert permissions in directives, "the workflow's permissions block is not where expected"
+    moved = directives.replace(permissions, "", 1).replace("jobs:\n", f"jobs:\n{permissions}", 1)
+    assert moved != directives, "the sabotage did not apply, so it proves nothing"
+    assert _triggers(moved) == ["workflow_dispatch"]
+    assert _unasked_triggers(moved) == []
+    # And the guard still bites on the moved file, so this is not a hole dressed as tolerance.
+    assert _unasked_triggers(moved.replace("\non:\n", "\non:\n  push:\n", 1)) == ["push"]
+
+
+def test_a_workflow_with_no_readable_on_key_is_named_rather_than_crashed_on() -> None:
+    """`"on":` is a key GitHub honours and this slice cannot find, so it says so (#104).
+
+    An `IndexError` from two frames inside a helper is loud enough to be safe but says nothing
+    about the file; the message does. The assertion is what makes this a diagnosis rather than
+    a traceback, so it is worth a case of its own.
+    """
+    quoted = _directives().replace("\non:\n", '\n"on":\n', 1)
+    assert quoted != _directives(), "the sabotage did not apply, so it proves nothing"
+    with pytest.raises(AssertionError, match="no top-level `on:` key"):
+        _triggers(quoted)
