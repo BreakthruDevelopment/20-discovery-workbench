@@ -501,9 +501,20 @@ def test_a_revision_with_no_build_line_is_not_mistaken_for_a_refusal() -> None:
 def _directives() -> str:
     """The workflow with its full-line comments removed.
 
-    Mirrors `test_verify_image_workflow.py`: the assertions below are about what the job *does*,
-    and this workflow's header discusses the very things they look for -- credentials, the
-    dispatched ref -- so a whole-file search would match the prose that says the job has none.
+    Kept as insurance, not because it is load-bearing today: measured 2026-12-06, an unstripped
+    `_directives()` passes every test in this module. This workflow's header does discuss
+    credentials and the dispatched ref, but no assertion here searches the whole file for them --
+    the credential check below reads this function's output and the trigger check reads only the
+    `on:` slice of it, which ends before the header. The sibling `test_verify_image_workflow.py`
+    is where the same stripping genuinely carries weight: `verify-image.yml`'s header names
+    `GITHUB_TOKEN` and `docker/login-action` outright, so a whole-file search there matches the
+    prose that says the job has none -- a test failing on its own documentation, which trains the
+    next reader to delete the documentation.
+
+    This file is one comment away from that, and the two modules are read and edited side by
+    side, so the stripping stays and this docstring says why it is kept rather than asserting a
+    match that does not currently happen (#102).
+
     Full-line comments only, so a directive smuggled onto a line with a trailing comment is
     still matched.
     """
@@ -555,14 +566,88 @@ def test_the_checkout_keeps_no_token_and_can_reach_the_pinned_commit() -> None:
     assert re.search(r"^          persist-credentials: false$", directives, re.MULTILINE)
 
 
-def test_the_job_never_fires_on_its_own() -> None:
-    """Three GETs against production, so the only trigger is a person asking for them.
+#: The only trigger this job may carry. `workflow_dispatch` is not in the list below because it
+#: *is* the person asking.
+ALLOWED_TRIGGERS = frozenset({"workflow_dispatch"})
 
-    A `schedule:` or a `push:` added here would smoke production on every commit, and the
-    negative control makes two requests of its own.
+#: Triggers worth naming in the sabotages below. Not the guard's input, deliberately (#102):
+#: an earlier version of this fix enumerated the forbidden names and asked whether each appeared
+#: in the `on:` block, which left the guard only as good as the tuple -- measured, dropping
+#: `workflow_call` from it passed 34 tests and misspelling `repository_dispatch` passed 35,
+#: because a name the workflow will never contain cannot fail an absence check and, with the
+#: sabotages parameterised over the same tuple, the dropped name took its own sabotage with it.
+#: So the guard reads the `on:` keys and refuses everything it does not expect, and these are
+#: examples rather than the definition. `workflow_call` is the one with teeth: a push-triggered
+#: workflow in this repo could `uses:` this one, and production would then be smoked on every
+#: push without any trigger being named here at all. `repository_dispatch` is that shape from
+#: outside the repo.
+UNASKED_TRIGGERS = (
+    "schedule",
+    "push",
+    "pull_request",
+    "workflow_run",
+    "workflow_call",
+    "repository_dispatch",
+    # Not a trigger GitHub has: the guard must refuse a key on its own terms, not by recognising
+    # a name from a list someone has to keep up to date.
+    "some_event_github_invents_next_year",
+)
+
+
+def _triggers(directives: str) -> list[str]:
+    """Every key of the workflow's `on:` block, in file order.
+
+    The slice is `on:` to `permissions:`, and only two-space keys count, so `inputs:` and the
+    input names nested under `workflow_dispatch:` are not triggers and a word in the header's
+    prose or a step's `if:` further down is not one either. Quote-tolerant: `"push":` is the
+    same key as `push:`.
+    """
+    on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
+    return [
+        match.group(1)
+        for match in re.finditer(r'^  "?([A-Za-z_][A-Za-z_0-9]*)"?\s*:', on_block, re.MULTILINE)
+    ]
+
+
+def _unasked_triggers(directives: str) -> list[str]:
+    """The `on:` keys that are not `workflow_dispatch` -- every way the job could fire unasked.
+
+    Returns rather than asserts so the guard below and its sabotages run this one function,
+    instead of a sabotage proving something about a second copy of the logic.
+    """
+    return [trigger for trigger in _triggers(directives) if trigger not in ALLOWED_TRIGGERS]
+
+
+def test_the_job_never_fires_on_its_own() -> None:
+    """Four GETs against production per run, so the only trigger is a person asking for them.
+
+    The run itself makes three -- `/healthz`, `/api/health` and `/` -- and the negative control
+    makes one: `smoke.sh` GETs `/healthz` and then `fail`s on the build comparison, before the
+    other two. Four is what `live-smoke.yml`'s header says. (This docstring said "three" and
+    "two requests of its own", which is five and neither count; #102 caught it one commit after
+    the #101 review had corrected the same arithmetic in the header.)
+
+    A `schedule:` or a `push:` added here would spend those four on every commit, and a
+    `workflow_call:` would let a push-triggered workflow spend them without naming a trigger
+    here at all. So the assertion is the whole key set and not a list of names to keep up to
+    date: anything but `workflow_dispatch` fails, including a trigger that does not exist yet.
     """
     directives = _directives()
-    on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
-    for trigger in ("schedule", "push", "pull_request", "workflow_run"):
-        assert f"{trigger}:" not in on_block, f"{trigger!r} would smoke production unasked"
-    assert "workflow_dispatch:" in on_block
+    assert _unasked_triggers(directives) == [], "these would smoke production unasked"
+    # Positive half: without it, a parse that silently returned nothing -- the `on:` block
+    # reindented, the key regex broken -- would satisfy the line above having read no keys.
+    assert _triggers(directives) == ["workflow_dispatch"]
+
+
+@pytest.mark.parametrize("trigger", UNASKED_TRIGGERS)
+def test_a_second_trigger_is_caught_whatever_it_is_called(trigger: str) -> None:
+    """The sabotage for the guard above, through the function the guard itself calls.
+
+    One case per name in `UNASKED_TRIGGERS`, the invented one included: dropping or misspelling
+    an entry can now only cost a sabotage case, never weaken the guard, which is the point of
+    reading the keys instead of the list (#102).
+    """
+    sabotaged = _directives().replace("\non:\n", f"\non:\n  {trigger}:\n", 1)
+    assert sabotaged != _directives(), "the sabotage did not apply, so it proves nothing"
+    assert _unasked_triggers(sabotaged) == [trigger]
+    assert _triggers(sabotaged) == [trigger, "workflow_dispatch"]

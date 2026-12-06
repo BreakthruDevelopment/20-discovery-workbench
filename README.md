@@ -113,7 +113,11 @@ Two settings in that stack are why the [`Dockerfile`](Dockerfile) looks the way 
 
 **What is deliberately not deployed.** The store is a SQLite file ([`store.py`](workbench/core/store.py)) and a Lambda's filesystem does not outlive an invoke, so the deployed surface is the two read-only endpoints and nothing else: no engagement is created, read or finalised over HTTP. The shared stack hands every app a Postgres `DATABASE_URL` and a `BETTER_AUTH_SECRET`; this app uses neither. The workbench itself is the `wb` command line, run against a local store.
 
-After a deploy, run the live smoke **from the revision that was deployed**, passing the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app:
+After a deploy, run the live smoke **from the revision that was deployed**, against the tag [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) pins for this app.
+
+**How it is actually run: the [`Live smoke`](.github/workflows/live-smoke.yml) workflow** (`workflow_dispatch`, from the Actions tab or `gh api -X POST .../actions/workflows/live-smoke.yml/dispatches -f ref=main`). The agent container that works this queue has no route to the domain — `curl https://app20.breakthruventures.ai/healthz` answers `CONNECT tunnel failed, response 403` — so three scheduled runs in a row left [#81](https://github.com/BreakthruDevelopment/20-discovery-workbench/issues/81) open before the job existed; a GitHub runner has the network. Nothing in it is hardcoded: it reads the expected **tag and the domain from `apps.yaml`**, so neither this README nor a workflow default has to be kept current, and it checks out the revision that tag names before running that revision's `scripts/smoke.sh`. It runs a negative control first — the same smoke against a build that cannot be deployed, required to be refused *for that reason* — so a green means the identity check was live. It takes four read-only GETs against production, no secrets, and fires only when a person dispatches it. Both inputs are optional overrides for the day `apps.yaml` cannot answer (a renamed entry, a `null` domain).
+
+The equivalent by hand, from a machine that can reach the domain:
 
 ```bash
 TAG=sha-0b3892c   # whatever apps.yaml pins for app20 at the time, not a fixed value
