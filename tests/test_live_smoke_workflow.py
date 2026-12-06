@@ -122,7 +122,12 @@ def _step_script(name_token: str) -> str:
 
 
 def _run(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Run a step's script the way Actions does: `bash -e`, from the checkout root."""
+    """Run a step's script the way Actions does: `bash -e`, from the checkout root.
+
+    `-e` is passed rather than left to each step's own `set -euo pipefail`, because that is
+    what Actions does with a `run:` block and because relying on the step to set it is what
+    let "drop `set -e` from the resolve step" survive the suite when review ran it.
+    """
     full = os.environ.copy()
     # Dropped for the same reason `smoke.sh`'s own tests drop it: `--build` falls back to it,
     # so an ambient value would decide what these assertions mean.
@@ -130,7 +135,7 @@ def _run(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     full.update(env)
     # S603: the step is a shell program. Running it is the test.
     return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", script],
+        ["/bin/bash", "-e", "-c", script],
         check=False,
         cwd=ROOT,
         env=full,
@@ -374,12 +379,32 @@ def test_dispatch_inputs_override_apps_yaml(tmp_path: Path) -> None:
     assert written["SMOKE_REF"] == "abcdef1"
 
 
-@pytest.mark.parametrize("bad", ["ftp://app20.example.com", "https://app20.example.com/$(id)"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "ftp://app20.example.com",
+        "https://app20.example.com/$(id)",
+        "https://app20.example.com`id`",
+        "https://app20.example.com;id",
+        # The injection the character check exists for: a newline writes an environment line of
+        # someone else's choosing for every step after this one.
+        "https://app20.example.com\nEVIL=pwned",
+        "https://app20.example.com\rEVIL=pwned",
+    ],
+)
 def test_a_malformed_url_input_is_refused(tmp_path: Path, bad: str) -> None:
     """These reach `$GITHUB_ENV` and then a shell, so the character set is checked, not trusted."""
     done, written = _resolve(tmp_path, url=bad)
     assert done.returncode != 0, _tail(done)
-    assert "SMOKE_URL" not in written
+    assert written == {}, written
+
+
+@pytest.mark.parametrize("bad", ["sha-0b3892c\nEVIL=pwned", "sha-0b3892c;id", "sha-$(id)"])
+def test_a_malformed_build_input_is_refused(tmp_path: Path, bad: str) -> None:
+    """The same door, the other input: `build` also reaches `$GITHUB_ENV` and a shell."""
+    done, written = _resolve(tmp_path, build=bad)
+    assert done.returncode != 0, _tail(done)
+    assert written == {}, written
 
 
 # --------------------------------------------------------------------------------------------
@@ -471,3 +496,73 @@ def test_a_revision_with_no_build_line_is_not_mistaken_for_a_refusal() -> None:
     assert done.returncode != 0, _tail(done)
     assert "did not reach the build comparison" in done.stdout
     assert "a build that cannot be deployed is refused" not in done.stdout
+
+
+def _directives() -> str:
+    """The workflow with its full-line comments removed.
+
+    Mirrors `test_verify_image_workflow.py`: the assertions below are about what the job *does*,
+    and this workflow's header discusses the very things they look for -- credentials, the
+    dispatched ref -- so a whole-file search would match the prose that says the job has none.
+    Full-line comments only, so a directive smuggled onto a line with a trailing comment is
+    still matched.
+    """
+    return "\n".join(
+        line
+        for line in WORKFLOW.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
+def test_the_workflow_asks_for_only_what_the_checkout_needs() -> None:
+    """The directives are not covered by running the steps, so they are pinned here.
+
+    Review found this gap: flipping `permissions:` to `write-all` passed all nineteen tests,
+    because every other test executes a `run:` block and none of them reads the YAML around it.
+    The sibling workflow has the same assertion for the same reason, and its single-key half
+    exists because the #94 review got a job-level override past the first version of it.
+    """
+    directives = _directives()
+    assert re.search(r"^permissions:\n  contents: read$", directives, re.MULTILINE), (
+        "the job needs `contents: read` for the checkout and nothing else"
+    )
+    # One `permissions:` key in the file: a job-level block overrides the workflow default, so
+    # the workflow-level grant above can stay exactly as written while the job is handed more.
+    # Quote-tolerant, because `"permissions":` is the same key.
+    keys = re.findall(r'^\s*"?permissions"?\s*:', directives, re.MULTILINE)
+    assert len(keys) == 1, (
+        f"a second `permissions:` key can re-grant what the first gives up: {keys}"
+    )
+    folded = directives.lower()
+    for credential in ("secrets.", "github_token", "github.token", "docker/login-action"):
+        assert credential not in folded, (
+            f"{credential!r} would hand this job a credential it has no use for, and the step "
+            "below executes a script from a dispatcher-chosen revision"
+        )
+
+
+def test_the_checkout_keeps_no_token_and_can_reach_the_pinned_commit() -> None:
+    """Both halves survived the suite until review pointed at them.
+
+    `fetch-depth: 0` is load-bearing: the deployed revision is almost never the tip, and a
+    shallow clone of the default branch would not contain it -- the job would then fail at the
+    checkout step rather than smoke the wrong revision, but it would never run.
+    `persist-credentials: false` is the one that matters for safety: the next step checks out a
+    revision the dispatcher chose and this job then executes that revision's `scripts/smoke.sh`.
+    """
+    directives = _directives()
+    assert re.search(r"^          fetch-depth: 0$", directives, re.MULTILINE)
+    assert re.search(r"^          persist-credentials: false$", directives, re.MULTILINE)
+
+
+def test_the_job_never_fires_on_its_own() -> None:
+    """Three GETs against production, so the only trigger is a person asking for them.
+
+    A `schedule:` or a `push:` added here would smoke production on every commit, and the
+    negative control makes two requests of its own.
+    """
+    directives = _directives()
+    on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
+    for trigger in ("schedule", "push", "pull_request", "workflow_run"):
+        assert f"{trigger}:" not in on_block, f"{trigger!r} would smoke production unasked"
+    assert "workflow_dispatch:" in on_block

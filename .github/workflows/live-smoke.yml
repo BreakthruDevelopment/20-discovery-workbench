@@ -174,7 +174,9 @@ jobs:
             echo "SMOKE_BUILD=$build"
             echo "SMOKE_REF=$ref"
           } >> "$GITHUB_ENV"
-          echo "apps.yaml pins ${tag} for '${app_name}' on ${domain}"
+          # The effective values, not the parsed ones: reporting `tag` here logged an empty
+          # string whenever an input replaced it, and this line is what a run gets cited by.
+          echo "apps.yaml gave tag='${tag:-<none>}' domain='${domain:-<none>}' for '${app_name}'"
           echo "smoking ${url} and requiring the answer to be ${build}"
 
       - uses: actions/checkout@v5
