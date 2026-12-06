@@ -1,0 +1,265 @@
+# The live smoke, run from somewhere that can actually reach the app.
+#
+# `scripts/smoke.sh --url` has been the live gate since #22 and is well tested (ten cases in
+# `tests/test_smoke.py`, including the stale-revision one it exists for). What was missing was
+# never the script: it was a runner. The agent container that works this queue has no route to
+# the domain -- `curl https://app20.breakthruventures.ai/healthz` answers
+# `CONNECT tunnel failed, response 403`, re-measured on 2026-12-06 -- so three scheduled runs in
+# a row recorded the same block and left #81 open, which is the one item between app 20 and
+# `status: done`. A GitHub runner has the network the container does not.
+#
+# Same move as `verify-image.yml` (#90/#94), for the same reason: a fact the deploy depends on
+# that nothing in either repo had actually looked at. That one asked whether the image is
+# anonymously pullable; this one asks whether the app that is *answering* is the build
+# `apps.yaml` pins.
+#
+# Nothing here is hardcoded, and that is deliberate. The expected tag and the domain are read
+# from `30-apps-infra/apps.yaml`, which is what the deployer applies, so this job asks the
+# gate's real question -- "is what apps.yaml pins what is live?" -- and cannot drift from it.
+# A pinned-in-YAML default tag would be wrong the day after the next pin bump and would then
+# fail honest deploys; a probe value going stale on a rename is this repo's #99.
+#
+# It proves it can fail before it reports a pass. The negative control runs `smoke.sh` against
+# the live app with a build that cannot be deployed and requires it to be *refused for that
+# reason*: if a build nothing published is accepted, the identity check is inert and a green on
+# the real tag would mean nothing. This repo has found a check that could not fail ten times
+# (#28, #39, #56, #83, #92's two parse sites, the four in the 2026-12-02 audit), which is why
+# the control is the first thing that runs and why it matches the refusal's text rather than
+# merely a non-zero exit -- an unreachable app is also non-zero, and that is not a refusal.
+#
+# Read-only against production: four GETs per run -- the negative control's `/healthz`, then the
+# real run's `/healthz`, `/api/health` and `/` -- no secrets, no credentials, and
+# `workflow_dispatch` only, so it never fires on its own.
+name: Live smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Base URL to smoke. Default: the domain apps.yaml gives app 20."
+        required: false
+        type: string
+      build:
+        description: "Expected build tag, e.g. sha-0b3892c. Default: the tag apps.yaml pins."
+        required: false
+        type: string
+
+# Only the checkout needs anything, and it needs only this. No `packages:`, no `id-token:`:
+# the job authenticates to nothing, and a later edit that wanted a credential has to say so here.
+permissions:
+  contents: read
+
+concurrency:
+  group: live-smoke
+  cancel-in-progress: false
+
+jobs:
+  live-smoke:
+    name: Live smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      INPUT_URL: ${{ inputs.url }}
+      INPUT_BUILD: ${{ inputs.build }}
+    steps:
+      - name: Resolve the deployed pin from apps.yaml
+        run: |
+          set -euo pipefail
+
+          # The seam the tests drive, and a no-op in CI: nothing sets either variable here, so
+          # this job reads the real `apps.yaml` over the network. `tests/test_live_smoke_workflow.py`
+          # points `APPS_YAML_URL` at a `file://` fixture, which lets it run this committed script
+          # unmodified against real `curl` rather than assert its text.
+          apps_yaml_url=${APPS_YAML_URL:-https://raw.githubusercontent.com/BreakthruDevelopment/30-apps-infra/main/apps.yaml}
+          app_name=${APPS_YAML_APP:-discovery-workbench}
+
+          yaml=$(mktemp)
+          if ! curl -fsS --max-time 30 "$apps_yaml_url" -o "$yaml"; then
+            echo "::error::could not read apps.yaml from ${apps_yaml_url}. That is this job"
+            echo "failing to ask, not a statement about the deployment: nothing has been"
+            echo "smoked, and the app has not been shown to be either healthy or stale."
+            exit 1
+          fi
+
+          # Range-scoped so a neighbouring entry's tag cannot be picked up: `apps.yaml` is a flat
+          # list and every app's keys are indented identically, so a bare `grep tag:` would match
+          # all of them and the first or last would win by accident. awk rather than a YAML
+          # parser: the dev group is mypy, pytest, pytest-timeout and ruff, and `publish.yml`
+          # and `verify-image.yml` parse with shell too.
+          entry=$(awk -v want="  - name: ${app_name}" '
+            $0 == want { inside = 1; next }
+            inside && /^  - name: / { inside = 0 }
+            inside && /^    tag: / { print "tag " $2 }
+            inside && /^    domain: / { print "domain " $2 }
+          ' "$yaml")
+          tag=$(awk '$1 == "tag" { print $2 }' <<<"$entry")
+          domain=$(awk '$1 == "domain" { print $2 }' <<<"$entry")
+
+          # The parse supplies the DEFAULTS, so an input is applied first and the parse is
+          # required only where no input replaced it. The order matters and the first version of
+          # this file had it wrong: both guards below sat above these two lines, so a renamed
+          # entry or a `domain: null` was refused *even when the operator passed the very inputs
+          # the error told them to pass* -- a guard that refuses the recovery its own message
+          # names, which would leave no way to run the live smoke at all. Found by review and by
+          # Codex independently on #101.
+          url=${INPUT_URL:-}
+          build=${INPUT_BUILD:-}
+
+          # An empty expectation must stop the job, and this is the one place that is easy to get
+          # wrong: `smoke.sh` treats a missing `--build` as "report which build answered" and
+          # exits 0 -- measured, not assumed -- so a rename of the entry, or a reindent of
+          # `apps.yaml`, would otherwise hand the real run below an empty `--build` and the job
+          # would go green having checked nothing. That is the inert check this repo keeps
+          # finding, one layer up. The guard is on the EFFECTIVE value rather than on the parse,
+          # which is both why an input can rescue a rename and why nothing downstream can be
+          # empty: `build` is non-empty past this point or the job is over.
+          if [ -z "$build" ]; then
+            if [ -z "$tag" ]; then
+              echo "::error::no 'tag' for an app named '${app_name}' in ${apps_yaml_url}, and no"
+              echo "'build' input to stand in for it. If the entry was renamed, dispatch again"
+              echo "with 'build' (and 'url') set, and fix the default in this workflow; do NOT"
+              echo "read an empty parse as a healthy app."
+              exit 1
+            fi
+            build=$tag
+          fi
+          if [ -z "$url" ]; then
+            if [ -z "$domain" ]; then
+              echo "::error::no 'domain' for an app named '${app_name}' in ${apps_yaml_url}, and"
+              echo "no 'url' input to stand in for it. Dispatch again with 'url' set."
+              exit 1
+            fi
+            if [ "$domain" = "null" ]; then
+              echo "::error::app '${app_name}' has 'domain: null' in apps.yaml, so it answers on"
+              echo "a cloud-default URL this job cannot derive. Dispatch again with 'url' set."
+              exit 1
+            fi
+            url=https://${domain}
+          fi
+
+          # Validated, not trusted. These three reach `$GITHUB_ENV`, where a newline would write
+          # an environment line of someone else's choosing for every later step; they also reach
+          # a shell as arguments. Only write-access accounts can dispatch this, so it is a lock
+          # on a door inside the house -- the kind that turns a mistake into an error.
+          case "$build" in
+            sha-*) ;;
+            *)
+              echo "::error::expected build '${build}' is not a sha-<commit> tag. The map check"
+              echo "in smoke.sh compares GET / against the committed map, so the smoke has to"
+              echo "run from the revision that is deployed, and only a sha- tag names one."
+              exit 1
+              ;;
+          esac
+          ref=${build#sha-}
+          case "$ref" in
+            "" | *[!0-9a-f]*)
+              echo "::error::'${build}' is not sha-<hex>: no revision can be checked out for it."
+              exit 1
+              ;;
+          esac
+          if [ "${#ref}" -lt 7 ]; then
+            echo "::error::'${build}' names fewer than 7 hex digits, which is ambiguous."
+            exit 1
+          fi
+          case "$url" in
+            https://*|http://*) ;;
+            *) echo "::error::url '${url}' is not http(s)"; exit 1 ;;
+          esac
+          case "$url" in
+            *[!A-Za-z0-9.:/_-]*) echo "::error::url '${url}' holds unexpected characters"; exit 1 ;;
+          esac
+
+          {
+            echo "SMOKE_URL=$url"
+            echo "SMOKE_BUILD=$build"
+            echo "SMOKE_REF=$ref"
+          } >> "$GITHUB_ENV"
+          # The effective values, not the parsed ones: reporting `tag` here logged an empty
+          # string whenever an input replaced it, and this line is what a run gets cited by.
+          echo "apps.yaml gave tag='${tag:-<none>}' domain='${domain:-<none>}' for '${app_name}'"
+          echo "smoking ${url} and requiring the answer to be ${build}"
+
+      - uses: actions/checkout@v5
+        with:
+          # The deployed revision is almost never the tip, so the tag's commit has to be
+          # reachable: a shallow clone of the default branch would not contain it.
+          fetch-depth: 0
+          # The next step checks out a revision the dispatcher chose and this job then executes
+          # a script from it. Nothing here needs a token afterwards, so it does not keep one.
+          persist-credentials: false
+
+      - name: Check out the revision the tag names
+        run: |
+          set -euo pipefail
+          # `GET /` is compared byte for byte against the committed map, so this must run from
+          # the revision that is deployed and not from the tip. smoke.sh's own header says so;
+          # getting it wrong reads as a stale server rather than as a stale checkout.
+          if ! git -c advice.detachedHead=false checkout --quiet "$SMOKE_REF"; then
+            echo "::error::no commit ${SMOKE_REF} in this repository, so there is no committed"
+            echo "coverage map to compare the live one against. If apps.yaml pins a tag built"
+            echo "from a commit that is not on this branch, say so rather than smoking the tip."
+            exit 1
+          fi
+          # The one guard on `smoke.sh`'s documented fail-open branch: with no committed map
+          # beside the script it checks statement ids only, and a stale map passes that branch.
+          if [ ! -f workbench/cli/exam_coverage.txt ]; then
+            echo "::error::no workbench/cli/exam_coverage.txt at ${SMOKE_REF}, so smoke.sh would"
+            echo "fall back to checking statement ids only -- a branch a stale map passes."
+            exit 1
+          fi
+          # Worth being explicit about which half comes from where: the `run:` scripts in this
+          # file are the dispatched ref's, while `scripts/smoke.sh` and the map compared against
+          # are the pinned revision's. A pin older than #22 serves no `build:` line and fails
+          # loudly at the control guard below rather than passing.
+          echo "checked out $(git rev-parse HEAD) for build ${SMOKE_BUILD}"
+
+      - name: Live smoke, negative control first
+        run: |
+          set -euo pipefail
+
+          # A build nothing could have published. Same sentinel shape as `verify-image.yml`'s
+          # nonexistent tag, and for the same purpose.
+          sentinel=sha-0000000
+          if [ "$SMOKE_BUILD" = "$sentinel" ]; then
+            echo "::error::the expected build is the control's own sentinel, so the control"
+            echo "cannot distinguish a refusal from a match. Dispatch a real tag."
+            exit 1
+          fi
+
+          # Belt and braces, not a fix: `smoke.sh` falls back to `WB_EXPECT_BUILD` only when
+          # `--build` is absent, and both invocations below always pass `--build`, so an ambient
+          # value cannot decide what this step asserts today. It is dropped so that a later edit
+          # which stops passing `--build` fails loudly instead of silently comparing against
+          # whatever the runner happened to export. `tests/test_smoke.py` drops it too.
+          unset WB_EXPECT_BUILD || true
+
+          control=$(mktemp)
+          # Can this job fail? If the live app accepts a build that cannot exist, the identity
+          # check is inert and a green below would be green for no reason.
+          if bash scripts/smoke.sh --url "$SMOKE_URL" --build "$sentinel" >"$control" 2>&1; then
+            echo "::error::${SMOKE_URL} was accepted as build ${sentinel}, which nothing ever"
+            echo "published. The build check is inert, so this job proves nothing and a pass on"
+            echo "${SMOKE_BUILD} below would be meaningless."
+            sed -e 's/^/    /' "$control" || true
+            exit 1
+          fi
+          # ...and it refused it for the right reason. `smoke.sh` exits non-zero for every
+          # failure it has -- an unreachable host, a 500, a missing build line, a stale map --
+          # and only one of those is the build comparison doing its job. A control that counts
+          # any non-zero exit as proof passes when the app is simply down, which is the exact
+          # shape of a guard that cannot fail.
+          if ! grep -q 'not the expected ' "$control"; then
+            echo "::error::the negative control did not reach the build comparison, so it"
+            echo "proves nothing about which build is live. smoke.sh failed for some other"
+            echo "reason -- the app is unreachable, unhealthy, or answering without a build"
+            echo "line (a revision older than #22). What it said:"
+            sed -e 's/^/    /' "$control" || true
+            exit 1
+          fi
+          echo "negative control: a build that cannot be deployed is refused, as it must be"
+
+          # Can it pass? Only if the live app reports the pinned build and this revision's map.
+          bash scripts/smoke.sh --url "$SMOKE_URL" --build "$SMOKE_BUILD"
+
+          echo "### Live smoke of \`${SMOKE_URL}\` OK -- build \`${SMOKE_BUILD}\`" \
+            >> "$GITHUB_STEP_SUMMARY"

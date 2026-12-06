@@ -1,0 +1,568 @@
+"""`live-smoke.yml` is **run**, against a fixture `apps.yaml` and a stub server, not grepped.
+
+The workflow exists because the live smoke is the last item between app 20 and `status: done`
+(#81) and no agent working this queue can run it: the container's egress proxy refuses
+`app20.breakthruventures.ai` with `CONNECT tunnel failed, response 403`. A GitHub runner can
+reach it. So the workflow is the gate, and this file is the guard on the gate.
+
+It executes the committed `run:` blocks because the two things that make the job worth anything
+both grep identically when broken:
+
+* **The parse.** `smoke.sh` treats an absent `--build` as "report which build answered" and
+  exits 0. So an `apps.yaml` parse that silently returns nothing -- an entry renamed, the file
+  reindented, `awk`'s range condition inverted -- hands the real run an empty `--build`, and the
+  job goes green having checked the one thing it was built to check: nothing.
+* **The negative control.** `smoke.sh` exits non-zero for an unreachable host exactly as it does
+  for a stale build. A control that counts any non-zero exit as proof therefore passes when the
+  app is simply down, and the job then reports a pass on the real tag moments later. That is this
+  repo's recurring defect -- ten found so far (#28, #39, #56, #83, #92's two parse sites, the four
+  in the 2026-12-02 audit) -- in the one place built to refuse it.
+
+Both are driven here by asking for an answer rather than by mocking: `APPS_YAML_URL` points at a
+`file://` fixture, so real `curl` runs against real YAML, and the smoke runs against a real HTTP
+server scripted to be a healthy deploy, a stale one, or nothing at all.
+
+What this does **not** cover, so nobody reads more into a green than is there:
+
+* The `Check out the revision the tag names` step is not executed. It would `git checkout` a
+  detached head in the working tree the test suite is running from. Its failure modes are loud
+  by construction (a missing commit aborts, and `test -f` follows), and the property that matters
+  -- that the map compared against is the deployed revision's -- is asserted below by serving the
+  committed map and nothing else.
+* The real domain is never contacted, by design: a runner that could reach it would be testing
+  the deployment rather than this logic, and that is the workflow's own job.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from workbench.cli.coverage import map_path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/live-smoke.yml"
+
+#: The two executable steps, by a token from their `name:`.
+RESOLVE = "Resolve the deployed pin"
+SMOKE = "negative control first"
+
+#: What the stub serves on `/healthz`, parameterised by the build it claims to be. The other
+#: three lines are what `smoke.sh` requires of a healthy server.
+HEALTH = "version: 0.1.0\nbuild: {build}\nreplay: ok\nstop_reason: end_turn\n"
+
+#: A fixture `apps.yaml`. The neighbours are not decoration: every app's keys sit at the same
+#: indentation, so they are what a `grep tag:` would wrongly match, and they carry tags that
+#: must never be chosen for app 20.
+APPS_YAML = """\
+apps:
+  - name: cost-scaler
+    clouds: [aws]
+    image: ghcr.io/breakthrudevelopment/31-cost-scaler
+    tag: sha-1111111
+    domain: app31.breakthruventures.ai
+    ai: gemini
+  - name: discovery-workbench
+    title: Discovery Workbench
+    clouds: [aws]
+    image: ghcr.io/breakthrudevelopment/20-discovery-workbench
+    tag: sha-{tag}
+    domain: {domain}
+    ai: demo
+  - name: enablement-kit
+    clouds: [aws]
+    image: ghcr.io/breakthrudevelopment/19-enablement-kit
+    tag: sha-2222222
+    domain: app19.breakthruventures.ai
+    ai: demo
+"""
+
+
+def _step_script(name_token: str) -> str:
+    """The `run:` block of the one step whose name holds `name_token`, dedented.
+
+    A hand-written reader rather than a YAML parser, following `test_verify_image_workflow.py`
+    and `test_image.py`: the dev group is mypy, pytest, pytest-timeout and ruff, and a workflow
+    test is not worth a dependency plus its stubs. The cost is that a reformatting of the file
+    could silently return nothing, so this fails on anything but exactly one match.
+    """
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    found: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not re.fullmatch(rf"\s+- name: .*{re.escape(name_token)}.*", line):
+            continue
+        while index < len(lines) and not lines[index].strip().startswith("run:"):
+            index += 1
+        assert index < len(lines), f"the {name_token!r} step has no `run:` block"
+        run_line = lines[index]
+        assert run_line.strip() == "run: |", f"the {name_token!r} step's `run:` is not a block"
+        indent = len(run_line) - len(run_line.lstrip()) + 2
+        index += 1
+        body: list[str] = []
+        while index < len(lines) and (
+            not lines[index].strip() or len(lines[index]) - len(lines[index].lstrip()) >= indent
+        ):
+            body.append(lines[index][indent:])
+            index += 1
+        found.append("\n".join(body).strip("\n") + "\n")
+    assert len(found) == 1, f"expected exactly one step whose name holds {name_token!r}"
+    return found[0]
+
+
+def _run(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run a step's script the way Actions does: `bash -e`, from the checkout root.
+
+    `-e` is passed rather than left to each step's own `set -euo pipefail`, because that is
+    what Actions does with a `run:` block and because relying on the step to set it is what
+    let "drop `set -e` from the resolve step" survive the suite when review ran it.
+    """
+    full = os.environ.copy()
+    # Dropped for the same reason `smoke.sh`'s own tests drop it: `--build` falls back to it,
+    # so an ambient value would decide what these assertions mean.
+    full.pop("WB_EXPECT_BUILD", None)
+    full.update(env)
+    # S603: the step is a shell program. Running it is the test.
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", "-e", "-c", script],
+        check=False,
+        cwd=ROOT,
+        env=full,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _resolve(
+    tmp_path: Path,
+    *,
+    yaml: str | None = None,
+    url: str = "",
+    build: str = "",
+    app: str = "discovery-workbench",
+    source: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """Run the resolve step on a `file://` fixture; return it and the `$GITHUB_ENV` it wrote."""
+    fixture = tmp_path / "apps.yaml"
+    fixture.write_text(
+        APPS_YAML.format(tag="0b3892c", domain="app20.breakthruventures.ai")
+        if yaml is None
+        else yaml,
+        encoding="utf-8",
+    )
+    github_env = tmp_path / "github_env"
+    github_env.write_text("", encoding="utf-8")
+    done = _run(
+        _step_script(RESOLVE),
+        {
+            "APPS_YAML_URL": source if source is not None else f"file://{fixture}",
+            "APPS_YAML_APP": app,
+            "INPUT_URL": url,
+            "INPUT_BUILD": build,
+            "GITHUB_ENV": str(github_env),
+        },
+    )
+    written: dict[str, str] = {}
+    for line in github_env.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            written[key] = value
+    return done, written
+
+
+class _Stub(BaseHTTPRequestHandler):
+    """A deploy that answers with whatever a test sets on it.
+
+    The real server always serves the committed map and the running package's build, so nothing
+    in-process can act like an older revision still answering -- which is the single failure a
+    post-deploy smoke exists to catch (#22).
+    """
+
+    health = ""
+    coverage = ""
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        cls = type(self)
+        chosen = cls.health if self.path in {"/healthz", "/api/health"} else cls.coverage
+        body = chosen.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+@contextmanager
+def _serving(build: str, coverage: str | None = None) -> Iterator[str]:
+    """A stub deploy claiming to be `build`, serving the committed map unless told otherwise."""
+    handler = type(
+        "_OneStub",
+        (_Stub,),
+        {
+            "health": HEALTH.format(build=build),
+            "coverage": map_path().read_text(encoding="utf-8") if coverage is None else coverage,
+        },
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@contextmanager
+def _serving_health(health: str) -> Iterator[str]:
+    """A stub deploy whose `/healthz` body is given verbatim, serving the committed map."""
+    handler = type(
+        "_HealthStub",
+        (_Stub,),
+        {"health": health, "coverage": map_path().read_text(encoding="utf-8")},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _smoke(url: str, build: str, summary: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return _run(
+        _step_script(SMOKE),
+        {
+            "SMOKE_URL": url,
+            "SMOKE_BUILD": build,
+            "GITHUB_STEP_SUMMARY": str(summary) if summary is not None else "/dev/null",
+        },
+    )
+
+
+def _tail(done: subprocess.CompletedProcess[str]) -> str:
+    return f"rc={done.returncode}\n--- stdout\n{done.stdout}\n--- stderr\n{done.stderr}"
+
+
+# --------------------------------------------------------------------------------------------
+# The parse: what the job will require of the live app comes from apps.yaml, or the job stops.
+# --------------------------------------------------------------------------------------------
+
+
+def test_the_pin_the_url_and_the_ref_come_from_apps_yaml(tmp_path: Path) -> None:
+    """And a neighbouring entry's tag is never chosen: the keys are identically indented."""
+    done, written = _resolve(tmp_path)
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_BUILD"] == "sha-0b3892c"
+    assert written["SMOKE_URL"] == "https://app20.breakthruventures.ai"
+    # The checkout ref, so `GET /` is compared against the deployed revision's committed map.
+    assert written["SMOKE_REF"] == "0b3892c"
+    assert "1111111" not in done.stdout and "2222222" not in done.stdout
+
+
+def test_a_renamed_entry_stops_the_job_instead_of_smoking_nothing(tmp_path: Path) -> None:
+    """The inert-check case, one layer up from `smoke.sh`.
+
+    An empty parse would reach the real run as an empty `--build`, which `smoke.sh` reports
+    rather than refuses -- so the job would go green having checked no build at all.
+    """
+    done, written = _resolve(tmp_path, app="discovery-workbench-renamed")
+    assert done.returncode != 0, _tail(done)
+    assert "SMOKE_BUILD" not in written
+    assert "read an empty parse as a healthy app" in done.stdout
+
+
+def test_inputs_rescue_a_renamed_entry(tmp_path: Path) -> None:
+    """The guard must not refuse the recovery its own error message instructs.
+
+    The first version of this workflow ran both parse guards *above* the input overrides, so a
+    renamed entry was refused even when the operator passed the very inputs the error told them
+    to pass -- leaving no way to run the live smoke, which is the one item between app 20 and
+    `status: done`. Found by review and by Codex independently on #101.
+    """
+    done, written = _resolve(
+        tmp_path,
+        app="discovery-workbench-renamed",
+        url="https://app20.breakthruventures.ai",
+        build="sha-0b3892c",
+    )
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_URL"] == "https://app20.breakthruventures.ai"
+    assert written["SMOKE_BUILD"] == "sha-0b3892c"
+    assert written["SMOKE_REF"] == "0b3892c"
+
+
+def test_a_url_input_rescues_a_null_domain(tmp_path: Path) -> None:
+    """The other half of the same defect: `domain: null` with a `url` input must proceed."""
+    done, written = _resolve(
+        tmp_path,
+        yaml=APPS_YAML.format(tag="0b3892c", domain="null"),
+        url="https://app20.breakthruventures.ai",
+    )
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_URL"] == "https://app20.breakthruventures.ai"
+    # The tag still comes from the parse: only the URL was overridden.
+    assert written["SMOKE_BUILD"] == "sha-0b3892c"
+
+
+def test_a_build_input_alone_still_requires_a_url(tmp_path: Path) -> None:
+    """Rescuing one half must not silently leave the other empty."""
+    done, written = _resolve(tmp_path, app="discovery-workbench-renamed", build="sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert written == {}
+    assert "no 'domain' for an app named" in done.stdout
+
+
+def test_an_unreadable_apps_yaml_stops_the_job(tmp_path: Path) -> None:
+    """Failing to ask is not a statement about the deployment, and must not read as one."""
+    done, written = _resolve(tmp_path, source=f"file://{tmp_path}/absent.yaml")
+    assert done.returncode != 0, _tail(done)
+    assert written == {}
+    assert "failing to ask" in done.stdout
+
+
+def test_a_tag_that_names_no_revision_stops_the_job(tmp_path: Path) -> None:
+    """`latest` would leave the map check comparing against whatever the tip happens to be."""
+    done, _ = _resolve(
+        tmp_path,
+        yaml=APPS_YAML.format(tag="0b3892c", domain="app20.breakthruventures.ai").replace(
+            "tag: sha-0b3892c", "tag: latest"
+        ),
+    )
+    assert done.returncode != 0, _tail(done)
+    assert "is not a sha-<commit> tag" in done.stdout
+
+
+def test_a_non_hex_or_short_sha_stops_the_job(tmp_path: Path) -> None:
+    for tag, expected in (("0b3892z", "is not sha-<hex>"), ("0b389", "fewer than 7 hex digits")):
+        done, _ = _resolve(
+            tmp_path, yaml=APPS_YAML.format(tag=tag, domain="app20.breakthruventures.ai")
+        )
+        assert done.returncode != 0, _tail(done)
+        assert expected in done.stdout
+
+
+def test_a_null_domain_asks_for_a_url_rather_than_guessing(tmp_path: Path) -> None:
+    done, _ = _resolve(tmp_path, yaml=APPS_YAML.format(tag="0b3892c", domain="null"))
+    assert done.returncode != 0, _tail(done)
+    assert "Dispatch again with 'url' set" in done.stdout
+
+
+def test_dispatch_inputs_override_apps_yaml(tmp_path: Path) -> None:
+    done, written = _resolve(tmp_path, url="https://staging.example.com", build="sha-abcdef1")
+    assert done.returncode == 0, _tail(done)
+    assert written["SMOKE_URL"] == "https://staging.example.com"
+    assert written["SMOKE_BUILD"] == "sha-abcdef1"
+    assert written["SMOKE_REF"] == "abcdef1"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "ftp://app20.example.com",
+        "https://app20.example.com/$(id)",
+        "https://app20.example.com`id`",
+        "https://app20.example.com;id",
+        # The injection the character check exists for: a newline writes an environment line of
+        # someone else's choosing for every step after this one.
+        "https://app20.example.com\nEVIL=pwned",
+        "https://app20.example.com\rEVIL=pwned",
+    ],
+)
+def test_a_malformed_url_input_is_refused(tmp_path: Path, bad: str) -> None:
+    """These reach `$GITHUB_ENV` and then a shell, so the character set is checked, not trusted."""
+    done, written = _resolve(tmp_path, url=bad)
+    assert done.returncode != 0, _tail(done)
+    assert written == {}, written
+
+
+@pytest.mark.parametrize("bad", ["sha-0b3892c\nEVIL=pwned", "sha-0b3892c;id", "sha-$(id)"])
+def test_a_malformed_build_input_is_refused(tmp_path: Path, bad: str) -> None:
+    """The same door, the other input: `build` also reaches `$GITHUB_ENV` and a shell."""
+    done, written = _resolve(tmp_path, build=bad)
+    assert done.returncode != 0, _tail(done)
+    assert written == {}, written
+
+
+# --------------------------------------------------------------------------------------------
+# The control: the job proves it can fail before it reports a pass.
+# --------------------------------------------------------------------------------------------
+
+
+def test_a_healthy_deploy_passes_and_records_what_it_smoked(tmp_path: Path) -> None:
+    """Named for what it asserts: that a pass happened and what the pass was *about*.
+
+    The step summary is the only place a run says which URL it reached, and a green citing
+    #81 has to be a green against production rather than against a dispatched `url` input --
+    so the line exists to be cited, and this pins it. The ordering the control depends on is
+    asserted by the two tests below, which fail if the control stops running first.
+    """
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    with _serving("sha-0b3892c") as url:
+        done = _smoke(url, "sha-0b3892c", summary=summary)
+    assert done.returncode == 0, _tail(done)
+    assert "a build that cannot be deployed is refused" in done.stdout
+    recorded = summary.read_text(encoding="utf-8")
+    assert url in recorded and "sha-0b3892c" in recorded, recorded
+
+
+def test_a_stale_revision_still_answering_fails() -> None:
+    """What the whole gate is for (#22): the old build answering a new pin."""
+    with _serving("sha-84001d2") as url:
+        done = _smoke(url, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "not the expected sha-0b3892c" in done.stdout + done.stderr
+
+
+def test_a_deploy_that_accepts_the_sentinel_fails_instead_of_passing() -> None:
+    """If a build nothing published is accepted, the identity check is inert.
+
+    This is the control's own reason to exist: the server below would pass the real run a
+    moment later, and that pass would mean nothing.
+    """
+    with _serving("sha-0000000") as url:
+        done = _smoke(url, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "The build check is inert" in done.stdout
+
+
+def test_an_unreachable_app_is_not_mistaken_for_a_refusal() -> None:
+    """A control that counts any non-zero exit as proof passes when the app is merely down."""
+    with closing(socket.socket()) as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead = f"http://127.0.0.1:{probe.getsockname()[1]}"
+    done = _smoke(dead, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "did not reach the build comparison" in done.stdout
+    assert "a build that cannot be deployed is refused" not in done.stdout
+
+
+def test_the_sentinel_cannot_be_the_expected_build() -> None:
+    """Dispatching the sentinel itself would leave the control unable to tell a match from a no."""
+    with _serving("sha-0000000") as url:
+        done = _smoke(url, "sha-0000000")
+    assert done.returncode != 0, _tail(done)
+    assert "the control's own sentinel" in done.stdout
+
+
+def test_a_stale_map_fails_even_when_the_build_matches() -> None:
+    """The second half of `smoke.sh`'s live gate, reached only once the build agrees."""
+    stale = map_path().read_text(encoding="utf-8").replace("\t", "\tSTALE", 1)
+    with _serving("sha-0b3892c", coverage=stale) as url:
+        done = _smoke(url, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "not this revision's committed coverage map" in done.stdout + done.stderr
+
+
+def test_a_revision_with_no_build_line_is_not_mistaken_for_a_refusal() -> None:
+    """The control must match the refusal it needs, not merely a word from `smoke.sh`'s output.
+
+    Review found this gap in the first version of these tests: loosening the control's
+    `grep -q 'not the expected '` to `'build'` passed all fifteen of them, because the only
+    negative-control case was an unreachable app, whose curl text holds no such word. A
+    revision older than #22 answers *without* a `build:` line, and `smoke.sh` says so in a
+    message that does contain "build" -- so with a loosened pattern the control would report
+    hearing a refusal that never happened. It reaches no wrong green (the real run fails on
+    the same server), but a guard that cannot tell an answer from an attempt is this repo's
+    recurring defect, and the log would assert something untrue.
+    """
+    no_build = "version: 0.1.0\nreplay: ok\nstop_reason: end_turn\n"
+    with _serving_health(no_build) as url:
+        done = _smoke(url, "sha-0b3892c")
+    assert done.returncode != 0, _tail(done)
+    assert "did not reach the build comparison" in done.stdout
+    assert "a build that cannot be deployed is refused" not in done.stdout
+
+
+def _directives() -> str:
+    """The workflow with its full-line comments removed.
+
+    Mirrors `test_verify_image_workflow.py`: the assertions below are about what the job *does*,
+    and this workflow's header discusses the very things they look for -- credentials, the
+    dispatched ref -- so a whole-file search would match the prose that says the job has none.
+    Full-line comments only, so a directive smuggled onto a line with a trailing comment is
+    still matched.
+    """
+    return "\n".join(
+        line
+        for line in WORKFLOW.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
+def test_the_workflow_asks_for_only_what_the_checkout_needs() -> None:
+    """The directives are not covered by running the steps, so they are pinned here.
+
+    Review found this gap: flipping `permissions:` to `write-all` passed all nineteen tests,
+    because every other test executes a `run:` block and none of them reads the YAML around it.
+    The sibling workflow has the same assertion for the same reason, and its single-key half
+    exists because the #94 review got a job-level override past the first version of it.
+    """
+    directives = _directives()
+    assert re.search(r"^permissions:\n  contents: read$", directives, re.MULTILINE), (
+        "the job needs `contents: read` for the checkout and nothing else"
+    )
+    # One `permissions:` key in the file: a job-level block overrides the workflow default, so
+    # the workflow-level grant above can stay exactly as written while the job is handed more.
+    # Quote-tolerant, because `"permissions":` is the same key.
+    keys = re.findall(r'^\s*"?permissions"?\s*:', directives, re.MULTILINE)
+    assert len(keys) == 1, (
+        f"a second `permissions:` key can re-grant what the first gives up: {keys}"
+    )
+    folded = directives.lower()
+    for credential in ("secrets.", "github_token", "github.token", "docker/login-action"):
+        assert credential not in folded, (
+            f"{credential!r} would hand this job a credential it has no use for, and the step "
+            "below executes a script from a dispatcher-chosen revision"
+        )
+
+
+def test_the_checkout_keeps_no_token_and_can_reach_the_pinned_commit() -> None:
+    """Both halves survived the suite until review pointed at them.
+
+    `fetch-depth: 0` is load-bearing: the deployed revision is almost never the tip, and a
+    shallow clone of the default branch would not contain it -- the job would then fail at the
+    checkout step rather than smoke the wrong revision, but it would never run.
+    `persist-credentials: false` is the one that matters for safety: the next step checks out a
+    revision the dispatcher chose and this job then executes that revision's `scripts/smoke.sh`.
+    """
+    directives = _directives()
+    assert re.search(r"^          fetch-depth: 0$", directives, re.MULTILINE)
+    assert re.search(r"^          persist-credentials: false$", directives, re.MULTILINE)
+
+
+def test_the_job_never_fires_on_its_own() -> None:
+    """Three GETs against production, so the only trigger is a person asking for them.
+
+    A `schedule:` or a `push:` added here would smoke production on every commit, and the
+    negative control makes two requests of its own.
+    """
+    directives = _directives()
+    on_block = directives.split("\non:", 1)[1].split("\npermissions:", 1)[0]
+    for trigger in ("schedule", "push", "pull_request", "workflow_run"):
+        assert f"{trigger}:" not in on_block, f"{trigger!r} would smoke production unasked"
+    assert "workflow_dispatch:" in on_block
