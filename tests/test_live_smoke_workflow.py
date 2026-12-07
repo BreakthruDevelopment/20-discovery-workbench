@@ -618,29 +618,56 @@ def _triggers(directives: str) -> list[str]:
     file: `['workflow_dispatch', 'group']`. That direction fails loudly rather than passing, but
     it fails an honest edit.
 
-    A column-zero line is only the *next key* if the block is a block-style mapping, which is
-    why anything else is refused rather than read. Two shapes end the slice early and stay valid
-    YAML, and they are caught in different places:
+    A column-zero line is only the *next key* if the block is a block-style mapping. Any other
+    shape that puts a line at column zero ends this slice early, and every trigger below it is
+    then invisible here.
 
-    * **A flow mapping whose line break lands at column zero.** The #105 review measured this
-      one as a silent pass: `yaml.safe_load` said `['workflow_dispatch', 'push']` while this
-      returned `['workflow_dispatch']` and all 41 tests passed. The permissions-bounded slice
-      caught it, so the `^\S` bound had traded a loud false positive for a silent false
-      negative -- this repo's recurring defect inside the guard built to refuse it. The flow
-      indicator check above is what closes it.
+    **The property, not a list of shapes.** Three consecutive rounds of review each found a new
+    shape that ends the slice early and stays valid YAML, and each time this docstring named a
+    closed set that the next round falsified -- #105 twice, then #106. So what is stated here is
+    the property rather than the membership:
+
+        This slice is trustworthy only when it ends at a top-level key.
+
+    What catches anything that ends it earlier is the **end probe** in
+    `test_the_on_block_ends_at_the_next_top_level_key_whatever_it_is`: it adds a `push:` at the
+    *end* of the shipped block and requires this function to see it. The probe does not care
+    which shape did the truncating, which is why it also holds for shapes nobody has measured
+    yet -- and why the two mechanisms below are *named cases* of the property rather than its
+    boundary. Each is pinned because it is load-bearing in its own way:
+
+    * **A flow mapping whose line break lands at column zero.** Measured by the #105 review as a
+      silent pass: `yaml.safe_load` said `['workflow_dispatch', 'push']` while this returned
+      `['workflow_dispatch']` and all 41 tests passed. The permissions-bounded slice had caught
+      it, so the `^\S` bound traded a loud false positive for a silent false negative -- this
+      repo's recurring defect inside the guard built to refuse it. The flow-indicator assertion
+      **below** closes it (it is below this docstring, in the body; this said "above" until
+      #106). It refuses a `[` or a `{` and nothing else: every other shape reaching this slice
+      is read, not refused, which is the other half of what #106 corrected here.
     * **A zero-indent block sequence**, `on:` followed by `- workflow_dispatch` / `- push`.
       Valid YAML, no flow indicator, and the slice is cut to a newline -- so this returns `[]`
-      and the *absence* check is vacuous against it. It is **the positive half of the guard**
-      (`_triggers(...) == ["workflow_dispatch"]`) that refuses it, not this function. That is
-      the reason the positive half is not redundant, and
-      `test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half` pins it so nobody
-      trims it (#105, second round: this docstring claimed flow style was the only such shape,
-      which was false).
+      and the *absence* check is vacuous against it. The guard's **positive half**
+      (`_triggers(...) == ["workflow_dispatch"]`) refuses it, which is why that half is not
+      redundant beside the absence check, and
+      `test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half` pins it.
 
-    Every other column-zero shape measured is invalid YAML and so cannot be a workflow at all:
-    `---`, `...`, a bare word, block scalars `|` and `>`, a `!!str` tag, quoted multi-line
-    scalars, and a `}` closing a flow opened above `on:`. A column-zero comment never reaches
-    here, because `_directives()` strips it.
+    The third shape, found by #106, is recorded as an **example of the property** and gets no
+    mechanism of its own, because the end probe already fails on it: a *quoted multi-line scalar
+    continued at column zero*, as in
+
+        description: "Expected build tag, e.g. sha-0b3892c. Default: the tag
+    apps.yaml pins."
+
+    which in either quote style is valid YAML, folds to the right string, leaves the job intact,
+    and makes **both** halves of the guard pass -- a silent pass here, caught one test over. (The
+    plain unquoted form of the same shape is a `ScannerError`.) Adding a fourth shape test would
+    rebuild the closed set that has now been wrong three times, so it is deliberately not here.
+
+    Other shapes have been measured invalid YAML, and so cannot be a workflow at all: `---`,
+    `...`, a bare word, block scalars `|` and `>`, a `!!str` tag, and a `}` closing a flow opened
+    above `on:`. That list is offered as evidence of what has been tried, not as a set to reason
+    from -- quoted multi-line scalars sat in it until #106 measured otherwise. A column-zero
+    comment never reaches here, because `_directives()` strips it.
     """
     _, found, rest = directives.partition("\non:")
     # Asserted, not indexed: `[1]` on a failed split raises `IndexError` from inside a helper
@@ -774,11 +801,13 @@ def test_a_flow_style_on_block_is_refused_rather_than_half_read() -> None:
     whole module passed. A guard that cannot see the trigger it exists to refuse is this repo's
     recurring defect, so flow style in the block is now a diagnosis rather than a parse.
 
-    It is not the only shape that ends the slice early and stays valid YAML: a zero-indent block
-    sequence does too, and the guard's positive half is what refuses that one -- see
-    `test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half`. Every other column-zero
-    shape measured is invalid YAML (`---`, `...`, a bare word, `|` and `>` block scalars, a
-    `!!str` tag, a quoted multi-line scalar).
+    It is one shape among several, and not a closed set: a zero-indent block sequence ends the
+    slice early too (refused by the guard's positive half -- see
+    `test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half`), and a quoted
+    multi-line scalar continued at column zero does it while passing *both* halves (#106, caught
+    by the end probe). This docstring named a closed set until #106 and was wrong, as the same
+    sentence in `_triggers` was wrong three rounds running; `_triggers`' docstring now states the
+    property the end probe enforces, and this test is one named case of it.
     """
     flow = '      url: {description: "Base URL to smoke.", required: false,\ntype: string}\n'
     sabotaged = _directives().replace(
@@ -804,10 +833,16 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     `_unasked_triggers` returns `[]` and **passes**, and only the positive half fails.
 
     Found by the second #105 review, after this module's docstrings had claimed flow style was
-    the only shape that could end the slice early while staying valid YAML. Nothing escapes
-    today, but a maintainer who believed that claim could trim the positive half as redundant
-    and reopen the silent pass the round before had just closed -- so the shape is pinned here
-    rather than described.
+    the only shape that could end the slice early while staying valid YAML. The shape is pinned
+    here rather than described so that nobody trims the positive half believing the absence
+    check already covers it.
+
+    What trimming it would *not* do is reopen a silent pass, which this docstring and the
+    comment below both claimed until #106. Measured: with this shape committed to the real
+    workflow, `test_the_on_block_ends_at_the_next_top_level_key_whatever_it_is` fails on its own
+    `_triggers(moved) == ["workflow_dispatch"]` whether or not the guard's positive half is
+    there. So the positive half is the guard's reason to keep that assertion, not the last line
+    of defence -- a claim written in the very round that added the end probe which refutes it.
     """
     directives = _directives()
     head, found, rest = directives.partition("\non:\n")
@@ -815,12 +850,20 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     next_top_level = re.search(r"^\S", rest, re.MULTILINE)
     assert next_top_level is not None, "nothing follows the `on:` block to cut it at"
     sequence = f"{head}\non:\n- workflow_dispatch\n- push\n\n{rest[next_top_level.start() :]}"
-    assert sequence != directives, "the sabotage did not apply, so it proves nothing"
+    # The usual `sequence != directives` stood here and provably could not fire, which is this
+    # repo's recurring defect in a line written to prevent it (#106). `-` is itself non-space, so
+    # for a file whose `on:` block already *is* this sequence the `^\S` search above matches at
+    # offset 0, the slice kept is the whole of `rest`, and the f-string prepends 28 more
+    # characters to it: `sequence` is strictly longer than `directives` in every case, the
+    # adversarial one included. What can fail, and is what the sabotage actually has to get
+    # right, is the shape it produced:
+    assert sequence.partition("\non:\n")[2].startswith("- workflow_dispatch\n- push\n"), (
+        "the sabotage did not produce a zero-indent block sequence, so it proves nothing"
+    )
     # No flow indicator, so the refusal above does not fire and the slice is simply empty.
-    # `== []` is the whole statement: the absence check is satisfied by it and the positive
-    # half's `== ["workflow_dispatch"]` cannot be, so that half is the only thing standing
-    # between this shape and a silent pass. (A third assertion spelling that out was here and
-    # was vacuous -- neutering it changed nothing, since `== []` already implies it.)
+    # `== []` is the whole statement: the absence check is satisfied by it, and the positive
+    # half's `== ["workflow_dispatch"]` cannot be. (A third assertion spelling that out was here
+    # and was vacuous -- neutering it changed nothing, since `== []` already implies it.)
     assert _triggers(sequence) == []
     assert _unasked_triggers(sequence) == [], "the absence check is vacuous here, by shape"
 
