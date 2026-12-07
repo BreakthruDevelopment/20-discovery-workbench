@@ -664,12 +664,12 @@ def _triggers(directives: str) -> list[str]:
     and makes **both** halves of the guard pass -- a silent pass here, caught by the end probe
     named above. (The plain unquoted form of the same shape is a `ScannerError`.) Adding a
     fourth shape test would rebuild the closed set that has now been wrong twice, so it is
-    deliberately not here -- and the #107 review gave a second reason: this is a *family*, not
-    a line. A single-quoted
-    continuation spliced into the `url:` input does it too, as does one whose column-zero tail
-    merely looks like a key (`"something\npermissions: read"`). A fixture would pin one instance
-    and imply the set had closed again. The other two shapes are pinned because each has a
-    *mechanism* -- a refusal, a positive half -- and this one has none; the probe is the guard.
+    deliberately not here -- and the #107 review gave a second reason: this is a *family*, not a
+    line. A single-quoted continuation spliced into the `url:` input does it too, as does one
+    whose column-zero tail merely looks like a key (`"something\npermissions: read"`). A fixture
+    would pin one instance and imply the set had closed again. The other two shapes are pinned
+    because each has a *mechanism* -- a refusal, a positive half -- and this one has none; the
+    probe is the guard.
 
     Other shapes have been measured invalid YAML, and so cannot be a workflow at all: `---`,
     `...`, a bare word, block scalars `|` and `>`, a `!!str` tag, and a `}` closing a flow opened
@@ -869,18 +869,13 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     # slice is the whole of `rest`, leaving `BLOCK + rest == rest` for a non-empty `BLOCK`.
     # Contradiction, for every input.
     #
-    # (The first version of this comment argued it from length -- "strictly longer in every
-    # case". The #107 review measured that false and backwards for the only input the test
-    # actually uses: against the shipped workflow `sequence` is 300 characters *shorter*, since
-    # the slice drops the real `on:` block. The delta is `28 - start`, negative whenever the
-    # next top-level key is more than 28 characters into `rest`, which is every realistic
-    # workflow. `+28` holds exactly when `start == 0` -- true of the adversarial file whose
-    # `on:` block already *is* this sequence, and of no realistic workflow. A false lemma under
-    # a true conclusion, in the line replacing a check that could not fail, is the same defect
-    # one layer up. Round two of that review then caught the correction itself: dropping the
-    # word "adversarial" from this sentence left "that file" pointing at the shipped workflow,
-    # three lines up, whose `start` is 328 -- a true scope with a false referent, in the same
-    # parenthetical, for the third time. The file is now named rather than pointed at.)
+    # Earlier versions of this comment argued the same conclusion from length instead, and the
+    # #107 review falsified four separate statements across four rounds in the three lines that
+    # did it -- including, twice over, a claim about which workflows have a positive delta. The
+    # arithmetic is the only part that ever held (`delta == 28 - start`, and `+28` exactly when
+    # `start == 0`, verified as an iff over 272,142 inputs), and the contradiction above needs
+    # none of it, so the prose is gone rather than corrected a fifth time. That history is in
+    # this file's commit log and in #107's reviews, which is where it belongs.
     #
     # What can fail, and is what the sabotage actually has to get right, is the shape it
     # produced:
