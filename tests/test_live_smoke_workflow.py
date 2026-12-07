@@ -662,8 +662,8 @@ def _triggers(directives: str) -> list[str]:
 
     which in either quote style is valid YAML, folds to the right string, leaves the job intact,
     and makes **both** halves of the guard pass -- a silent pass here, caught by the end probe
-    three test functions down. (The
-    plain unquoted form of the same shape is a `ScannerError`.) Adding a fourth shape test would
+    named above. (The plain unquoted form of the same shape is a `ScannerError`.) Adding a
+    fourth shape test would
     rebuild the closed set that has now been wrong twice, so it is deliberately not here -- and
     the #107 review gave a second reason: this is a *family*, not a line. A single-quoted
     continuation spliced into the `url:` input does it too, as does one whose column-zero tail
@@ -874,7 +874,8 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     # actually uses: against the shipped workflow `sequence` is 300 characters *shorter*, since
     # the slice drops the real `on:` block. The delta is `28 - start`, negative whenever the next
     # top-level key is more than 28 characters into `rest`, which is every realistic workflow;
-    # `+28` holds for the adversarial file alone. A false lemma under a true conclusion, in the
+    # `+28` holds exactly when `start == 0`, of which that file is one case. A false lemma
+    # under a true conclusion, in the
     # line replacing a check that could not fail, is the same defect one layer up.)
     #
     # What can fail, and is what the sabotage actually has to get right, is the shape it
