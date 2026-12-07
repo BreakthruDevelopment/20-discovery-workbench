@@ -623,9 +623,11 @@ def _triggers(directives: str) -> list[str]:
     then invisible here.
 
     **The property, not a list of shapes.** Three consecutive rounds of review each found a new
-    shape that ends the slice early and stays valid YAML, and each time this docstring named a
-    closed set that the next round falsified -- #105 twice, then #106. So what is stated here is
-    the property rather than the membership:
+    shape that ends the slice early and stays valid YAML -- #105 twice, then #106 -- and twice
+    the set this docstring had named was falsified by the next one. (Twice, not three times: the
+    first round's slice was bounded by `permissions:` and named no set, and the third round's set
+    is what #106 falsified and this change removes.) So what is stated here is the property
+    rather than the membership:
 
         This slice is trustworthy only when it ends at a top-level key.
 
@@ -659,9 +661,15 @@ def _triggers(directives: str) -> list[str]:
     apps.yaml pins."
 
     which in either quote style is valid YAML, folds to the right string, leaves the job intact,
-    and makes **both** halves of the guard pass -- a silent pass here, caught one test over. (The
+    and makes **both** halves of the guard pass -- a silent pass here, caught by the end probe
+    three test functions down. (The
     plain unquoted form of the same shape is a `ScannerError`.) Adding a fourth shape test would
-    rebuild the closed set that has now been wrong three times, so it is deliberately not here.
+    rebuild the closed set that has now been wrong twice, so it is deliberately not here -- and
+    the #107 review gave a second reason: this is a *family*, not a line. A single-quoted
+    continuation spliced into the `url:` input does it too, as does one whose column-zero tail
+    merely looks like a key (`"something\npermissions: read"`). A fixture would pin one instance
+    and imply the set had closed again. The other two shapes are pinned because each has a
+    *mechanism* -- a refusal, a positive half -- and this one has none; the probe is the guard.
 
     Other shapes have been measured invalid YAML, and so cannot be a workflow at all: `---`,
     `...`, a bare word, block scalars `|` and `>`, a `!!str` tag, and a `}` closing a flow opened
@@ -841,8 +849,9 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     comment below both claimed until #106. Measured: with this shape committed to the real
     workflow, `test_the_on_block_ends_at_the_next_top_level_key_whatever_it_is` fails on its own
     `_triggers(moved) == ["workflow_dispatch"]` whether or not the guard's positive half is
-    there. So the positive half is the guard's reason to keep that assertion, not the last line
-    of defence -- a claim written in the very round that added the end probe which refutes it.
+    there. So this shape is the reason to keep the guard's positive half, but that half is not
+    the last line of defence -- a claim written in the very round that added the end probe which
+    refutes it.
     """
     directives = _directives()
     head, found, rest = directives.partition("\non:\n")
@@ -851,12 +860,25 @@ def test_a_zero_indent_sequence_is_refused_by_the_guards_positive_half() -> None
     assert next_top_level is not None, "nothing follows the `on:` block to cut it at"
     sequence = f"{head}\non:\n- workflow_dispatch\n- push\n\n{rest[next_top_level.start() :]}"
     # The usual `sequence != directives` stood here and provably could not fire, which is this
-    # repo's recurring defect in a line written to prevent it (#106). `-` is itself non-space, so
-    # for a file whose `on:` block already *is* this sequence the `^\S` search above matches at
-    # offset 0, the slice kept is the whole of `rest`, and the f-string prepends 28 more
-    # characters to it: `sequence` is strictly longer than `directives` in every case, the
-    # adversarial one included. What can fail, and is what the sabotage actually has to get
-    # right, is the shape it produced:
+    # repo's recurring defect in a line written to prevent it (#106). The impossibility is total,
+    # and the proof is a contradiction rather than a length argument: `directives` is
+    # `head + "\non:\n" + rest` and `sequence` is `head + "\non:\n" + BLOCK + rest[start:]`,
+    # where `BLOCK` is this f-string's 28 literal characters and `start` is the `^\S` offset
+    # above. Equality needs `BLOCK + rest[start:] == rest`, so `rest` must begin with `BLOCK`
+    # -- which puts `-` at offset 0, and `-` is itself non-space, so `start == 0` and the kept
+    # slice is the whole of `rest`, leaving `BLOCK + rest == rest` for a non-empty `BLOCK`.
+    # Contradiction, for every input.
+    #
+    # (The first version of this comment argued it from length -- "strictly longer in every
+    # case". The #107 review measured that false and backwards for the only input the test
+    # actually uses: against the shipped workflow `sequence` is 300 characters *shorter*, since
+    # the slice drops the real `on:` block. The delta is `28 - start`, negative whenever the next
+    # top-level key is more than 28 characters into `rest`, which is every realistic workflow;
+    # `+28` holds for the adversarial file alone. A false lemma under a true conclusion, in the
+    # line replacing a check that could not fail, is the same defect one layer up.)
+    #
+    # What can fail, and is what the sabotage actually has to get right, is the shape it
+    # produced:
     assert sequence.partition("\non:\n")[2].startswith("- workflow_dispatch\n- push\n"), (
         "the sabotage did not produce a zero-indent block sequence, so it proves nothing"
     )
